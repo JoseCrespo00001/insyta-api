@@ -117,3 +117,49 @@ def test_multiplo_absurdo_sigue_marcandose():
 
 def test_cifra_pelada_con_palabra_moneda_sigue_contando():
     assert 68000 in stated_prices("cuesta 68000 pesos")
+
+
+def test_inventario_con_separador_de_miles_no_dispara_veto():
+    for texto in (
+        "Tenemos 1.000 unidades en stock.",
+        "Quedan 2,500 UDS.",
+        "Disponibles 1.200.000 piezas.",
+        "Ingresaron 1.500 pares de zapatos",
+        "Stock: 1.000",
+        "INVENTARIO = 2,500",
+        "Stock disponible: 1.000",
+    ):
+        assert stated_prices(texto) == [], texto
+        assert check_prices(texto, CATALOGO).ok, texto
+
+
+def test_inventario_solo_excluye_la_cantidad_contigua():
+    texto = "Stock: 1.000 unidades. Precio 15.700 por unidad. Total 31.400."
+    assert stated_prices(texto) == [15700, 31400]
+    assert check_prices(texto, CATALOGO).ok
+    texto = "Quedan 1.000 unidades a $23.333 cada una."
+    assert check_prices(texto, CATALOGO).contradicciones == [23333]
+
+
+def test_moneda_y_precio_unitario_prevalecen_sobre_etiquetas_de_inventario():
+    for texto in (
+        "Liquidación de stock: $1.000 por unidad",
+        "Valor del inventario: 1.000 pesos",
+        "Precio del stock: ARS 1.000",
+        "Precio: 1.000 ARS por unidad",
+        "Precio: 1.000 por unidad",
+        "En stock a 1.000 cada uno",
+        "Precio del stock: 1.000",
+        "Stock: 1.000 por unidad",
+    ):
+        assert stated_prices(texto) == [1000], texto
+
+
+def test_cantidad_no_justifica_un_total_inventado_por_ser_multiplo():
+    texto = "Tenemos 1.000 unidades. Total del pedido: $2.000."
+    assert check_prices(texto, {"precio": 1000}).contradicciones == [2000]
+
+
+def test_precio_despues_de_stock():
+    assert stated_prices("Stock: 1.000\n$8500 por unidad") == [8500]
+    assert stated_prices("Stock: 1.000 $8500 por unidad") == [8500]

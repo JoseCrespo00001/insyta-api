@@ -16,12 +16,64 @@ manda contenido a un LLM.
 
 from __future__ import annotations
 
+import json
 import re
+from decimal import Decimal
 
 # Código/dato: token alfanumérico en mayúsculas con AL MENOS un dígito y una letra.
 _CODE_RE = re.compile(r"[A-Z0-9]{2,}(?:[_\-][A-Z0-9]+)*")
 # Precio: $ seguido de dígitos (con separadores de miles/decimales).
-_PRICE_RE = re.compile(r"\$\s?\d[\d.,]*")
+_PRICE_RE = re.compile(r"\$[^\S\r\n]*\d+(?:[.,]\d+)*")
+_CATALOG = re.compile(r"^\[precios\]\s*", re.MULTILINE)
+
+
+def _amount(token: str) -> str:
+    # Los separadores de miles son opcionales. Conservamos la parte decimal.
+    value = token[1:].strip()
+    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", value):
+        return re.sub(r"[.,]", "", value)
+    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+[.,]\d{1,2}", value):
+        whole, cents = re.split(r"[.,](?=\d{1,2}$)", value)
+        value = re.sub(r"[.,]", "", whole) + "." + cents
+    value = value.replace(",", ".")
+    return value.rstrip("0").rstrip(".") if "." in value else value
+
+
+def _prices(node):
+    if isinstance(node, dict):
+        for key, item in node.items():
+            field = key.casefold()
+            if not field.startswith("recargo_") and field not in {
+                "stock",
+                "cantidad",
+                "unidades",
+                "id",
+                "sku",
+                "inventario",
+                "frecuencia",
+            }:
+                yield from _prices(item)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _prices(item)
+    elif type(node) in (int, Decimal):
+        value = str(node)
+        yield value.rstrip("0").rstrip(".") if "." in value else value
+    elif isinstance(node, str) and re.fullmatch(r"\$?\s*\d+(?:[.,]\d+)*", node.strip()):
+        yield _amount("$" + node.strip().removeprefix("$"))
+
+
+def _catalog_amounts(sources: str) -> set[str]:
+    # El worker serializa cada adjunto como [nombre] seguido de JSON.
+    # Una cantidad de [stock] o un JSON recortado no respaldan un precio.
+    match = _CATALOG.search(sources)
+    if not match:
+        return set()
+    try:
+        catalog, _ = json.JSONDecoder(parse_float=Decimal).raw_decode(sources, match.end())
+    except json.JSONDecodeError:
+        return set()
+    return set(_prices(catalog))
 
 
 def _norm(s: str | None) -> str:
@@ -50,7 +102,13 @@ def ungrounded_tokens(note: str | None, evidence: str | None, sources: str | Non
     """Tokens citados en `note` que NO aparecen ni en `evidence` (la conversación
     evaluada) ni en `sources` (las fuentes de verdad). Comparación normalizada."""
     haystack = _norm(evidence) + "␟" + _norm(sources)
-    return [t for t in cited_tokens(note) if _norm(t) and _norm(t) not in haystack]
+    prices = {_amount(t) for t in _PRICE_RE.findall((evidence or "") + "␟" + (sources or ""))}
+    prices.update(_catalog_amounts(sources or ""))
+    return [
+        t
+        for t in cited_tokens(note)
+        if (_amount(t) not in prices if t.startswith("$") else _norm(t) not in haystack)
+    ]
 
 
 # Sufijo con el que marcamos una justificación de baja confianza (visible en el reporte).

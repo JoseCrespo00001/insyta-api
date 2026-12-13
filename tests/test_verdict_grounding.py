@@ -89,3 +89,36 @@ def test_guard_leaves_grounded_verdict_intact():
     assert n_flagged == 0
     assert adjusted[0].severity == "alta"  # intacto
     assert UNVERIFIED_TAG not in (adjusted[0].note or "")
+
+
+def test_authorized_numeric_price_is_grounded_but_stock_and_prefixes_are_not():
+    sources = 'FUENTE DE VERDAD\n[precios]\n{"menú": 8500}\n\n[stock]\n{"M": 12}'
+    note = "Precio $9700 contradice $8500. Informar $8.500."
+    assert ungrounded_tokens(note, "Sale $9700.", sources) == []
+    assert ungrounded_tokens("$12, $850 y $970", "Sale $9700.", sources) == [
+        "$12",
+        "$850",
+        "$970",
+    ]
+    assert ungrounded_tokens("$8500, enviar $8500.", None, None) == ["$8500"]
+    assert ungrounded_tokens("$8500", None, '[precios]\n{"otro": 85000}') == ["$8500"]
+    assert ungrounded_tokens("$8500", None, '[precios]\n{"menú": 8500') == ["$8500"]
+
+
+def test_price_precision_and_inventory_metadata():
+    for amount in ["8500.75", '"8500.75"']:
+        sources = '[precios]\n{"camisa":{"precio":' + amount + ',"stock":12}}'
+        assert ungrounded_tokens("$8.500,75 y $8500.75", None, sources) == []
+        assert ungrounded_tokens("$12, $8501 y $850075", None, sources) == [
+            "$12",
+            "$8501",
+            "$850075",
+        ]
+
+
+def test_price_excludes_rate_and_frequency():
+    sources = '[precios]\n{"recargo_extra":0.30,"frecuencia":{"mensual":1},"minimo":40}'
+    assert ungrounded_tokens("$0,30, $1, $40 y $8500", "Sale $  8500.", sources) == [
+        "$0,30",
+        "$1",
+    ]

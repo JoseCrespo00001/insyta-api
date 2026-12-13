@@ -48,6 +48,11 @@ try:
 except Exception:  # pragma: no cover - settings unavailable in some CI contexts
     settings_url = None
 
+# Never fall back to the application URL in alembic.ini during a test run.
+if os.getenv("ENVIRONMENT", "").lower() == "test":
+    if not settings_url or settings_url != os.getenv("TEST_DATABASE_URL"):
+        raise RuntimeError("Alembic could not confirm the configured test database")
+
 if settings_url:
     # GUARDA ANTI-PROD (fuera del try, para que el raise NO se trague): correr una
     # migración local contra una DB REMOTA (Supabase/prod) por accidente es como se

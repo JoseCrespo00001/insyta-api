@@ -39,8 +39,19 @@ _PELADA = r"\d+"
 _MONEY_RE = re.compile(
     rf"(?:(?P<sym>{_SYM})\s*)?"
     rf"(?P<num>{_MILES}|{_PELADA})"
-    rf"(?:\s*(?P<sym_post>{_SYM}))?",
+    rf"(?:[^\S\r\n]*(?P<sym_post>{_SYM})(?!\s*\d))?",
     re.IGNORECASE,
+)
+
+# Una cantidad con separador de miles puede parecer un monto. Exigir una
+# etiqueta contigua evita descartar otros precios del mismo mensaje.
+_STOCK_LABEL = re.compile(
+    r"(?:^|[.;,\n|])[ \t]*(?:stock|existencias|inventario)(?:[ \t]+disponible)?[ \t]*[:=][ \t]*$",
+    re.IGNORECASE,
+)
+_UNIT_PRICE = re.compile(r"\s*(?:por unidad\b|cada un[oa]\b|c/u\b)", re.IGNORECASE)
+_STOCK_UNITS = re.compile(
+    r"[^\S\r\n]*(?:unidades|uds|unid|piezas|pares)\b", re.IGNORECASE
 )
 
 # Cuántas unidades de un mismo producto se consideran un carrito plausible.
@@ -93,8 +104,15 @@ def stated_prices(text: str) -> list[int]:
             continue
         tiene_moneda = bool(m.group("sym") or m.group("sym_post"))
         tiene_separador = bool(re.search(r"[.,]", raw))
-        if not tiene_moneda and not tiene_separador:
-            continue
+        if not tiene_moneda:
+            if not tiene_separador:
+                continue
+            start, end = m.span("num")
+            if _STOCK_UNITS.match(text, end) or (
+                _STOCK_LABEL.search(text, max(0, start - 48), start)
+                and not _UNIT_PRICE.match(text, end)
+            ):
+                continue
         found.append(n)
     return found
 
