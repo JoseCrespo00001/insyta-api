@@ -35,6 +35,17 @@ def test_ungrounded_flags_absent_code():
     assert ungrounded_tokens(note, message, sources) == ["LOC_D073"]
 
 
+def test_code_grounding_requires_complete_case_insensitive_match():
+    note = "El agente citó LOC_D073"
+    for text, expected in [
+        ("Código: LOC_D0734", ["LOC_D073"]),
+        ("Código: LOC_D073-4", ["LOC_D073"]),
+        ("Código: (LoC_d073).", []),
+    ]:
+        assert ungrounded_tokens(note, text, None) == expected
+        assert ungrounded_tokens(note, None, text) == expected
+
+
 def test_grounded_code_present_in_message_not_flagged():
     # Si el bot realmente dijo el código, citarlo NO es alucinación del juez.
     note = "El bot inventó el código NEOTECH25 que no existe"
@@ -95,6 +106,7 @@ def test_authorized_numeric_price_is_grounded_but_stock_and_prefixes_are_not():
     sources = 'FUENTE DE VERDAD\n[precios]\n{"menú": 8500}\n\n[stock]\n{"M": 12}'
     note = "Precio $9700 contradice $8500. Informar $8.500."
     assert ungrounded_tokens(note, "Sale $9700.", sources) == []
+    assert ungrounded_tokens("Precio $8.500 y $850", None, sources) == ["$850"]
     assert ungrounded_tokens("$12, $850 y $970", "Sale $9700.", sources) == [
         "$12",
         "$850",

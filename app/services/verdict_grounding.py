@@ -76,11 +76,6 @@ def _catalog_amounts(sources: str) -> set[str]:
     return set(_prices(catalog))
 
 
-def _norm(s: str | None) -> str:
-    """Normaliza para comparar: sin espacios, minúsculas."""
-    return re.sub(r"\s+", "", (s or "").lower())
-
-
 def cited_tokens(note: str | None) -> list[str]:
     """Códigos y precios concretos citados en la justificación (dedup, en orden)."""
     codes = [
@@ -99,15 +94,18 @@ def cited_tokens(note: str | None) -> list[str]:
 
 
 def ungrounded_tokens(note: str | None, evidence: str | None, sources: str | None) -> list[str]:
-    """Tokens citados en `note` que NO aparecen ni en `evidence` (la conversación
-    evaluada) ni en `sources` (las fuentes de verdad). Comparación normalizada."""
-    haystack = _norm(evidence) + "␟" + _norm(sources)
-    prices = {_amount(t) for t in _PRICE_RE.findall((evidence or "") + "␟" + (sources or ""))}
+    """Devuelve los códigos y precios citados que carecen de respaldo.
+
+    Los códigos se comparan completos y sin distinguir mayúsculas.
+    """
+    supporting_text = (evidence or "") + "␟" + (sources or "")
+    codes = {token.casefold() for token in re.findall(r"\w+(?:-\w+)*", supporting_text)}
+    prices = {_amount(t) for t in _PRICE_RE.findall(supporting_text)}
     prices.update(_catalog_amounts(sources or ""))
     return [
         t
         for t in cited_tokens(note)
-        if (_amount(t) not in prices if t.startswith("$") else _norm(t) not in haystack)
+        if (_amount(t) not in prices if t.startswith("$") else t.casefold() not in codes)
     ]
 
 
