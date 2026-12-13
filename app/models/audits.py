@@ -108,6 +108,10 @@ class AuditConversation(UUIDPrimaryKeyMixin, SoftDeleteMixin, Base):
         ForeignKey("organizations.id", ondelete="CASCADE"),
         nullable=False,
     )
+    # NULL = legacy, {} = pending, populated = this run's immutable result.
+    evaluation_snapshot: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True, server_default="{}"
+    )
     included_in_report: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True
     )

@@ -8,13 +8,15 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
 from app.models import Evaluation, Project
+from app.services.report_metrics import quality_summary_query, rounded_metric
 
 router = APIRouter(prefix="/api/v1", tags=["score"])
+_tenant_session = Depends(get_db_with_tenant_context)
 
 
 class ProjectScoreResponse(BaseModel):
@@ -29,27 +31,20 @@ class ProjectScoreResponse(BaseModel):
 )
 async def get_project_score(
     project_public_id: str,
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
 ) -> ProjectScoreResponse:
     project_id = (
-        await session.execute(
-            select(Project.id).where(Project.public_id == project_public_id)
-        )
+        await session.execute(select(Project.id).where(Project.public_id == project_public_id))
     ).scalar_one_or_none()
     if project_id is None:
         raise HTTPException(status_code=404, detail="Project not found")
 
     row = (
-        await session.execute(
-            select(
-                func.avg(Evaluation.score).label("avg_score"),
-                func.count(Evaluation.id).label("count"),
-            ).where(Evaluation.project_id == project_id, Evaluation.score.isnot(None))
-        )
+        await session.execute(quality_summary_query().where(Evaluation.project_id == project_id))
     ).one()
-    avg = int(round(row.avg_score)) if row.avg_score is not None else None
+    avg = rounded_metric(row.avg_score)
     return ProjectScoreResponse(
         project_public_id=project_public_id,
         score=avg,
-        evaluation_count=int(row.count or 0),
+        evaluation_count=row.scored,
     )

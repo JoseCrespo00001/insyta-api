@@ -12,8 +12,9 @@ import json
 import logging
 from typing import Literal
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, StrictInt, ValidationError
 
+from app.llm.prompts.eval_v1 import BUSINESS_RULES, audit_criteria, transcript
 from app.llm.router import FatalLLMError, TransientLLMError
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,8 @@ ISSUE_TYPES: tuple[str, ...] = (
     "otro",
 )
 
-SYSTEM_PROMPT = """Sos un auditor de calidad de conversaciones de atención al cliente.
+SYSTEM_PROMPT = (
+    """Sos un auditor de calidad de conversaciones de atención al cliente.
 Recibís una conversación (mensajes anonimizados) y debés evaluar CADA mensaje del
 asistente. Para cada mensaje del asistente devolvé un veredicto:
 - label: "ok" | "warning" | "error"
@@ -38,23 +40,29 @@ asistente. Para cada mensaje del asistente devolvé un veredicto:
 - issue_subtype: subtipo corto en snake_case (o null)
 - severity: "baja" | "media" | "alta" | "critica" (o null si label=ok)
 - note: explicación breve (<=160 chars) de por qué (o null si ok)
-IMPORTANTE sobre alucinación: si el contexto trae un bloque "FUENTE DE VERDAD"
-(datos autoritativos del negocio: precios, stock, plazos, CBU, etc.), un dato del
-bot que COINCIDE con esa fuente (o con el flujo esperado) NO es alucinación. Solo
-marcá "alucinacion" si el bot afirma algo que CONTRADICE la fuente de verdad o que
-no está respaldado por ella ni por el flujo. No penalices datos correctos.
-Considerá especialmente los aspectos de énfasis y la instrucción libre del auditor.
-Respondé SOLO JSON con esta forma: {"verdicts":[{"seq":N,"label":...,"issue_type":...,"issue_subtype":...,"severity":...,"note":...}]}
+"""
+    + BUSINESS_RULES
+    + """
+Marcá error_politica solo ante una contradicción con una regla explícita aplicable,
+y alucinacion solo ante una afirmación falsa comprobable. En note identificá
+el dato o regla y la diferencia concreta, sin datos personales. Si juzgás una
+política, agregá policy_basis con el texto completo y exacto de la regla comercial
+en los datos del negocio, sin incluir datos personales. En otro caso omitilo. La frustración
+del cliente no implica mala atención. Evaluá cómo responde el agente. No
+atribuyas intención de compra al cliente por una oferta del agente.
+Respondé SOLO JSON con esta forma: {"verdicts":[{"seq":N,"label":...,"issue_type":...,"issue_subtype":...,"severity":...,"note":...,"policy_basis":...}]}
 Incluí un verdict por cada mensaje con role=assistant, usando su seq."""
+)
 
 
 class MessageVerdict(BaseModel):
-    seq: int
+    seq: StrictInt
     label: Literal["ok", "warning", "error"]
     issue_type: str | None = None
     issue_subtype: str | None = None
     severity: Literal["baja", "media", "alta", "critica"] | None = None
     note: str | None = None
+    policy_basis: str | None = None
 
 
 class _JudgeResponse(BaseModel):
@@ -73,18 +81,11 @@ def _build_user_prompt(
         lines.append(f"Objetivo de la campaña: {objective}")
     if flow_context:
         lines.append(f"Contexto (empresa + flujo esperado):\n{flow_context}")
-    if emphasis:
-        lines.append(f"Énfasis: {', '.join(emphasis)}")
-    if free_text:
-        lines.append(f"Instrucción del auditor: {free_text}")
-    lines.append(
-        "Juzgá cada mensaje del asistente según si AYUDA a cumplir el objetivo y "
-        "sigue el flujo/empresa; marcá error/warning cuando se desvía."
-    )
-    lines.append("Conversación:")
-    for m in messages:
-        content = m.get("content_anonymized") or m.get("content") or ""
-        lines.append(f"[seq={m['seq']}] {m['role']}: {content}")
+    criteria = audit_criteria(emphasis, free_text)
+    if criteria:
+        lines.append(criteria)
+    lines.append("Conversación (un mensaje JSON por línea):")
+    lines.append(transcript(messages))
     return "\n".join(lines)
 
 
@@ -108,7 +109,9 @@ async def _anthropic(user_prompt: str) -> str:
 
     key = get_anthropic_key()
     if not key:
-        raise FatalLLMError("API key de Anthropic no configurada para la organización (sin fallback a la key de plataforma)")
+        raise FatalLLMError(
+            "API key de Anthropic no configurada para la organización (sin fallback a la key de plataforma)"
+        )
     client = AsyncAnthropic(api_key=key)
     try:
         resp = await client.messages.create(
@@ -129,7 +132,9 @@ async def _openai(user_prompt: str) -> str:
 
     key = get_openai_key()
     if not key:
-        raise FatalLLMError("API key de OpenAI no configurada para la organización (sin fallback a la key de plataforma)")
+        raise FatalLLMError(
+            "API key de OpenAI no configurada para la organización (sin fallback a la key de plataforma)"
+        )
     client = AsyncOpenAI(api_key=key)
     try:
         resp = await client.chat.completions.create(
@@ -152,16 +157,20 @@ async def _deepseek(user_prompt: str) -> str:
     from app.llm.credentials import (
         DEEPSEEK_BASE_URL,
         DEEPSEEK_MODEL,
+        DEEPSEEK_OPTIONS,
         get_deepseek_key,
     )
 
     key = get_deepseek_key()
     if not key:
-        raise FatalLLMError("API key de DeepSeek no configurada para la organización (sin fallback a la key de plataforma)")
+        raise FatalLLMError(
+            "API key de DeepSeek no configurada para la organización (sin fallback a la key de plataforma)"
+        )
     client = AsyncOpenAI(api_key=key, base_url=DEEPSEEK_BASE_URL)
     try:
         resp = await client.chat.completions.create(
             model=DEEPSEEK_MODEL,
+            extra_body=DEEPSEEK_OPTIONS,
             temperature=0,
             response_format={"type": "json_object"},
             messages=[
@@ -189,9 +198,7 @@ async def judge_messages(
         provider or "anthropic",
         len(messages),
     )
-    user_prompt = _build_user_prompt(
-        messages, emphasis, free_text, objective, flow_context
-    )
+    user_prompt = _build_user_prompt(messages, emphasis, free_text, objective, flow_context)
     # Orden de intento según el motor elegido.
     chain = [_deepseek, _anthropic] if provider == "deepseek" else [_anthropic, _openai]
     text = None
@@ -205,6 +212,14 @@ async def judge_messages(
             continue
     if text is None:
         raise last_exc or FatalLLMError("no judge provider available")
-    verdicts = _parse(text)
+    assistant_seqs = {m["seq"] for m in messages if m["role"] == "assistant"}
+    verdicts = []
+    for verdict in _parse(text):
+        if verdict.seq not in assistant_seqs:
+            continue
+        assistant_seqs.remove(verdict.seq)
+        if verdict.label == "ok":
+            verdict = MessageVerdict(seq=verdict.seq, label="ok", policy_basis=verdict.policy_basis)
+        verdicts.append(verdict)
     logger.info("[AUDIT:MSG] judge devolvió verdicts=%d", len(verdicts))
     return verdicts

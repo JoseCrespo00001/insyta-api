@@ -16,8 +16,8 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import Depends
-from sqlalchemy import event, text
+from fastapi import Depends, HTTPException, Request
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -26,9 +26,10 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import ORMExecuteState, Session, with_loader_criteria
 
-from app.core.auth import CurrentUser, get_current_user
+from app.core.auth import CurrentUser, _parse_uuid_list, get_current_user
 from app.core.config import get_settings
 from app.models.base import SoftDeleteMixin
+from app.models.tenancy import User
 
 
 def _build_engine() -> AsyncEngine:
@@ -86,8 +87,12 @@ async def get_db() -> AsyncIterator[AsyncSession]:
         yield session
 
 
+_current_member = Depends(get_current_user)
+
+
 async def get_db_with_tenant_context(
-    current_user: CurrentUser = Depends(get_current_user),
+    request: Request,
+    current_user: CurrentUser = _current_member,
 ) -> AsyncIterator[AsyncSession]:
     """Open a session with `app.current_org` + `app.allowed_projects` set for RLS.
 
@@ -102,7 +107,6 @@ async def get_db_with_tenant_context(
     state is ever tainted upstream.
     """
     org_id_str = str(current_user.org_id)
-    allowed = ",".join(str(p) for p in current_user.allowed_project_ids)
 
     async with async_session_factory() as session:
         async with session.begin():
@@ -110,6 +114,31 @@ async def get_db_with_tenant_context(
                 text("SELECT set_config('app.current_org', :v, true)"),
                 {"v": org_id_str},
             )
+            # Revalidate membership for every request, including stale org claims.
+            member = await session.scalar(
+                select(User).where(
+                    User.supabase_user_id == current_user.user_id,
+                    User.org_id == current_user.org_id,
+                )
+            )
+            if member is None:
+                raise HTTPException(status_code=403, detail="Organization membership required")
+            # Reviewers can only mutate their own cards through the Kanban's
+            # versioned endpoints. Those endpoints revalidate card ownership.
+            if member.role == "viewer":
+                route = request.scope.get("route")
+                review_write = getattr(route, "name", None) in {"change_review", "add_note"}
+                if request.method not in {"GET", "HEAD"} and not review_write:
+                    raise HTTPException(403, detail="Permiso de revisión insuficiente.")
+                if getattr(route, "name", None) == "list_llm_keys":
+                    raise HTTPException(403, detail="Permiso de revisión insuficiente.")
+            session.info["member_role"] = member.role
+            session.info["member_id"] = member.id
+            allowed = ""
+            if member.role not in {"owner", "admin"}:
+                projects = _parse_uuid_list(member.allowed_project_ids)
+                # Empty is reserved for unrestricted workers and administrators.
+                allowed = ",".join(map(str, projects)) or str(uuid.UUID(int=0))
             await session.execute(
                 text("SELECT set_config('app.allowed_projects', :v, true)"),
                 {"v": allowed},

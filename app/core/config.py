@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 
 from pydantic import Field, SecretStr, ValidationInfo, field_validator
@@ -107,4 +108,6 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
+    if os.environ.get("INSYTA_LOCAL_ONLY") == "1":
+        return Settings(_env_file=None)
     return Settings()

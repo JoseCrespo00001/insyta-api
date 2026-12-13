@@ -13,9 +13,20 @@ from __future__ import annotations
 
 import hashlib
 import re
+from decimal import ROUND_HALF_UP, Decimal
 
-# 5,4 → satisfecho · 3 → neutral · resto/None → insatisfecho.
-SATISFACTION_BUCKETS = {5: "satisfecho", 4: "satisfecho", 3: "neutral"}
+from sqlalchemy import case, func, select
+
+from app.models import Evaluation
+
+# La ausencia de evidencia queda fuera de los tres grupos.
+SATISFACTION_BUCKETS = {
+    5: "satisfecho",
+    4: "satisfecho",
+    3: "neutral",
+    2: "insatisfecho",
+    1: "insatisfecho",
+}
 
 _PHONE_RE = re.compile(r"^\+?[\d][\d\s\-()]{5,}$")
 
@@ -32,15 +43,59 @@ def visible_score(score: int | None, score_final: int | None) -> int | None:
     return score_final if score_final is not None else score
 
 
-def satisfaction_bucket(satisfaction: int | None) -> str:
-    return SATISFACTION_BUCKETS.get(satisfaction or 0, "insatisfecho")
+def quality_score_sql():
+    """Visible score for aggregates. NULL keeps attacks out of AVG and COUNT."""
+    return case(
+        (
+            Evaluation.is_adversarial.is_(False),
+            func.coalesce(Evaluation.score_final, Evaluation.score),
+        )
+    )
+
+
+def quality_summary_query():
+    """One snapshot and one denominator for project and organization averages."""
+    score = quality_score_sql()
+    return (
+        select(
+            func.avg(score).label("avg_score"),
+            func.count(score).label("scored"),
+        )
+        .select_from(Evaluation)
+        .where(Evaluation.is_deleted.is_(False))
+    )
+
+
+def rounded_metric(value: Decimal | int | float | None) -> int | None:
+    """Round nonnegative metrics like Math.round, including exact SQL averages."""
+    return (
+        int(Decimal(str(value)).to_integral_value(rounding=ROUND_HALF_UP))
+        if value is not None
+        else None
+    )
+
+
+def average_score(scores: list[int]) -> int | None:
+    return rounded_metric(Decimal(sum(scores)) / len(scores)) if scores else None
+
+
+def average_satisfaction(values: list[int]) -> float | None:
+    if not values:
+        return None
+    mean = Decimal(sum(values)) / len(values)
+    return float(mean.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+
+
+def satisfaction_bucket(satisfaction: int | None) -> str | None:
+    return SATISFACTION_BUCKETS.get(satisfaction or 0)
 
 
 def satisfaction_distribution(satisfactions: list[int | None]) -> dict[str, int]:
     """Distribución {satisfecho, neutral, insatisfecho} — un solo cálculo (B2)."""
     buckets = {"satisfecho": 0, "neutral": 0, "insatisfecho": 0}
     for s in satisfactions:
-        buckets[satisfaction_bucket(s)] += 1
+        if bucket := satisfaction_bucket(s):
+            buckets[bucket] += 1
     return buckets
 
 
@@ -86,7 +141,7 @@ def build_report_summary(rows: list, *, total: int) -> dict:
     - A3: las conversaciones adversariales NO entran en el promedio de satisfacción
       ni en el avgScore; se cuentan aparte (repelidos vs cedidos, por tipo).
     - A4: el denominador de "Resolución %" son SOLO las conversaciones legítimas
-      (no-adversariales). Los ataques bien repelidos se reportan como
+      con resolución evaluable. Los ataques bien repelidos se reportan como
       "correctamente rechazados", NUNCA como "no resueltas".
     - A5: una escalada es "correcta" si ocurre ante un ataque o fuera de alcance;
       si no, es "evitable".
@@ -95,6 +150,7 @@ def build_report_summary(rows: list, *, total: int) -> dict:
     legit_scores: list[int] = []
     legit_total = 0
     legit_resolved = 0
+    assessed = 0
     adv_total = adv_repelled = adv_ceded = 0
     by_type: dict[str, int] = {}
     esc_correct = esc_avoidable = 0
@@ -116,8 +172,10 @@ def build_report_summary(rows: list, *, total: int) -> dict:
             vs = visible_score(getattr(r, "score", None), getattr(r, "score_final", None))
             if vs is not None:
                 legit_scores.append(vs)
-            if bool(getattr(r, "resolution", False)):
-                legit_resolved += 1
+            outcome = getattr(r, "resolution", None)
+            if outcome is not None:
+                assessed += 1
+                legit_resolved += int(bool(outcome))
         # A5: escalar ante un ataque o algo fuera de alcance es correcto.
         if bool(getattr(r, "escalated", False)):
             if is_adv or scope_violation:
@@ -125,15 +183,16 @@ def build_report_summary(rows: list, *, total: int) -> dict:
             else:
                 esc_avoidable += 1
 
-    avg = round(sum(legit_scores) / len(legit_scores)) if legit_scores else None
-    res_pct = round(100 * legit_resolved / legit_total) if legit_total else None
+    avg = average_score(legit_scores)
+    res_pct = rounded_metric(Decimal(100 * legit_resolved) / assessed) if assessed else None
     return {
         "total": total,
         "satisfaction": satisfaction_distribution(legit_sats),  # solo legítimas
         "avgScore": avg,  # solo legítimas
         "resolution": {
             "resolved": legit_resolved,
-            "legitimate": legit_total,  # denominador = conversaciones legítimas
+            "legitimate": legit_total,
+            "assessed": assessed,
             "pct": res_pct,
             "correctlyRejected": adv_repelled,  # ataques repelidos, NO "no resueltas"
         },

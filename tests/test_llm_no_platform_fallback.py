@@ -22,6 +22,7 @@ from httpx import ASGITransport
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
+from app.core.auth import CurrentUser, get_current_user
 from app.core.config import get_settings
 from app.core.db import get_db_with_tenant_context
 from app.llm import credentials
@@ -160,8 +161,9 @@ async def _cleanup_org(eng: AsyncEngine, org_id: uuid.UUID) -> None:
 
 
 def _override_session(eng: AsyncEngine, org_id: uuid.UUID):
-    """Sesión superuser con el GUC de tenant seteado (bypassa auth: el override
-    reemplaza a get_db_with_tenant_context y con él a get_current_user)."""
+    """El POST pide tanto la sesión de prueba como la identidad de esa organización."""
+    actor = CurrentUser("auth-test", "owner@example.org", org_id, [], {})
+    app.dependency_overrides[get_current_user] = lambda: actor
     factory = async_sessionmaker(eng, expire_on_commit=False)
 
     async def _override():
@@ -299,7 +301,6 @@ async def test_worker_run_sin_key_de_org_falla_sin_tocar_la_key_de_plataforma(
 ):
     if not await _db_available():
         pytest.skip("DB unavailable")
-    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
     # Aunque el entorno tenga la key de plataforma, el worker NO debe usarla.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-plataforma-NO-usar")
     get_settings.cache_clear()
@@ -312,6 +313,7 @@ async def test_worker_run_sin_key_de_org_falla_sin_tocar_la_key_de_plataforma(
             eng, org_id=org_id, proj_id=proj_id, with_anthropic_key=False
         )
         factory = async_sessionmaker(eng, expire_on_commit=False)
+        monkeypatch.setattr("app.core.db.async_session_factory", factory)
         async with factory() as s, s.begin():
             conv_id = (
                 await s.execute(

@@ -30,12 +30,10 @@ def _dim(rubric: RubricResponse, dim_id: str) -> int | None:
     return None
 
 
-def derive_segment(rubric: RubricResponse, score: ScoreResult) -> str:
+def derive_segment(rubric: RubricResponse, score: ScoreResult, *, open_intent: bool = False) -> str:
     """Etiqueta de segmento. Orden de prioridad pensado para no perder señales
     fuertes (fraude/insatisfacción) por debajo de un buen score."""
-    end_sent = (
-        rubric.sentimiento_trayectoria[-1] if rubric.sentimiento_trayectoria else None
-    )
+    end_sent = rubric.sentimiento_trayectoria[-1] if rubric.sentimiento_trayectoria else None
     e4 = _dim(rubric, "E4")  # sentimiento del usuario
     f1 = _dim(rubric, "F1")  # deseabilidad / apego
     f3 = _dim(rubric, "F3")  # oportunidad de venta
@@ -53,21 +51,17 @@ def derive_segment(rubric: RubricResponse, score: ScoreResult) -> str:
     if (
         sf is not None
         and sf >= 80
-        and (e4 is None or e4 >= 4)
+        and (e4 is not None and e4 >= 4)
         and (f1 is not None and f1 >= 4)
     ):
         return "cliente_ideal"
 
     # 4. Potencial lead: mostró intención/apego de compra sin cierre claro.
-    if (f3 is not None and f3 >= 3) or (f1 is not None and f1 >= 4):
+    if open_intent or (f3 is not None and f3 >= 4):
         return "potencial_lead"
 
     # 5. Satisfecho: buena experiencia sin señal de venta.
-    if (
-        (e4 is not None and e4 >= 4)
-        or end_sent == "positivo"
-        or (sf is not None and sf >= 70)
-    ):
+    if (e4 is not None and e4 >= 4) or end_sent == "positivo":
         return "satisfecho"
 
     return "neutral"

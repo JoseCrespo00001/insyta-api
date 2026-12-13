@@ -18,12 +18,17 @@ import logging
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Conversation, Evaluation, Message
 from app.models.reputation import UserReputation
-from app.services.report_metrics import is_phone_like
+from app.services.report_metrics import (
+    average_satisfaction,
+    average_score,
+    is_phone_like,
+    quality_score_sql,
+)
 from app.services.reputation import client_pseudonym, hash_user_key
 
 logger = logging.getLogger(__name__)
@@ -88,8 +93,10 @@ async def list_clients(session: AsyncSession, project_id: uuid.UUID) -> list[dic
                 Conversation.contact_name,
                 Conversation.started_at,
                 Conversation.created_at,
-                Evaluation.score,
-                Evaluation.satisfaction,
+                quality_score_sql().label("score"),
+                case((Evaluation.is_adversarial.is_(False), Evaluation.satisfaction)).label(
+                    "satisfaction"
+                ),
                 Evaluation.segment,
             )
             .outerjoin(Evaluation, Evaluation.conversation_id == Conversation.id)
@@ -133,10 +140,8 @@ async def list_clients(session: AsyncSession, project_id: uuid.UUID) -> list[dic
                 "userKey": hash_user_key(ext),
                 "display": _display_name(c["contactName"], ext),
                 "conversations": c["conversations"],
-                "avgScore": (round(sum(c["scores"]) / len(c["scores"])) if c["scores"] else None),
-                "avgSatisfaction": (
-                    round(sum(c["sats"]) / len(c["sats"]), 1) if c["sats"] else None
-                ),
+                "avgScore": average_score(c["scores"]),
+                "avgSatisfaction": average_satisfaction(c["sats"]),
                 "etiqueta": rep.etiqueta if rep else "neutral",
                 "respectful": _respectful(rep),
                 "riesgoso": bool(rep.usuario_riesgoso) if rep else False,
@@ -145,7 +150,7 @@ async def list_clients(session: AsyncSession, project_id: uuid.UUID) -> list[dic
             }
         )
     # Los riesgosos / con peor score primero.
-    out.sort(key=lambda x: (not x["riesgoso"], x["avgScore"] or 100))
+    out.sort(key=lambda x: (not x["riesgoso"], x["avgScore"] if x["avgScore"] is not None else 101))
     return out
 
 
@@ -186,8 +191,10 @@ async def get_client_profile(
                 Conversation.contact_phone,
                 Conversation.started_at,
                 Conversation.preview,
-                Evaluation.score,
-                Evaluation.satisfaction,
+                quality_score_sql().label("score"),
+                case((Evaluation.is_adversarial.is_(False), Evaluation.satisfaction)).label(
+                    "satisfaction"
+                ),
                 Evaluation.segment,
                 Evaluation.topic,
                 Evaluation.tone,
@@ -197,6 +204,10 @@ async def get_client_profile(
             .where(
                 Conversation.project_id == project_id,
                 Conversation.external_id == external_id,
+            )
+            .order_by(
+                func.coalesce(Conversation.started_at, Conversation.created_at).desc(),
+                Conversation.id.desc(),
             )
         )
     ).all()
@@ -233,9 +244,10 @@ async def get_client_profile(
         # B5: pseudónimo + user_key; sin external_id/teléfono/nombre-crudo.
         "userKey": hash_user_key(external_id),
         "display": _display_name(rows[0].contact_name, external_id),
+        "latestConversationId": rows[0].public_id,
         "conversations": len(rows),
-        "avgScore": round(sum(scores) / len(scores)) if scores else None,
-        "avgSatisfaction": round(sum(sats) / len(sats), 1) if sats else None,
+        "avgScore": average_score(scores),
+        "avgSatisfaction": average_satisfaction(sats),
         "frustratedCount": sum(1 for r in rows if r.frustration),
         "etiqueta": rep.etiqueta if rep else "neutral",
         "respectful": _respectful(rep),

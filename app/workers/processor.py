@@ -21,7 +21,7 @@ import logging
 import re
 import uuid
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,14 +29,16 @@ from sqlalchemy.orm import undefer
 
 from app.core.db import engine, tenant_txn
 from app.models import Message, Upload
-from app.services.anonymizer import anonymize
+from app.services.anonymizer import anonymize_batch
 from app.services.celery_app import celery_app
 from app.services.idempotency import upsert_conversation_idempotent
-from app.workers.parsers import ConversationDTO, get_parser
+from app.workers.parsers import ConversationDTO, custom, get_parser
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PLATFORM = "custom_sdk"
+MESSAGE_BATCH_SIZE = 500
+_UPLOAD_ERROR = "No se pudo procesar la carga. Revisá el formato del archivo."
 
 
 async def _load_upload_blob(
@@ -116,30 +118,27 @@ async def _persist_messages(
     org_id: uuid.UUID,
     dtos: list,
 ) -> int:
-    rows = []
-    for seq, dto in enumerate(dtos):
-        rows.append(
+    # Keep one transaction and stable sequence numbers across bounded inserts.
+    for start in range(0, len(dtos), MESSAGE_BATCH_SIZE):
+        batch = dtos[start : start + MESSAGE_BATCH_SIZE]
+        masked = anonymize_batch([dto.content or "" for dto in batch])
+        rows = [
             {
                 "id": uuid.uuid4(),
                 "public_id": f"msg_{uuid.uuid4().hex[:16]}",
                 "conversation_id": conversation_id,
                 "project_id": project_id,
                 "org_id": org_id,
-                "seq": seq,
+                "seq": start + index,
                 "role": dto.role,
                 "content": dto.content,
-                # PII tokenizada: nunca debe llegar cruda al LLM (iron rule).
-                # Los judges leen content_anonymized con fallback a content.
-                "content_anonymized": (
-                    anonymize(dto.content).text if dto.content else None
-                ),
+                "content_anonymized": masked[index] if dto.content else None,
                 "timestamp": dto.timestamp,
             }
-        )
-    if not rows:
-        return 0
-    await session.execute(Message.__table__.insert().values(rows))
-    return len(rows)
+            for index, dto in enumerate(batch)
+        ]
+        await session.execute(Message.__table__.insert().values(rows))
+    return len(dtos)
 
 
 async def process_conversations(
@@ -215,8 +214,10 @@ async def _set_upload_status(upload_id: uuid.UUID, org_id: uuid.UUID, **fields) 
 
 async def _run(upload_id: uuid.UUID, org_id: uuid.UUID) -> dict:
     csv_bytes, platform, meta = await _load_upload_blob(upload_id, org_id)
-    parser = get_parser(platform)
-    parsed = list(parser(csv_bytes))
+    if platform == DEFAULT_PLATFORM:
+        parsed = list(custom.parse(csv_bytes, filename=meta["filename"]))
+    else:
+        parsed = list(get_parser(platform)(csv_bytes))
     project_id = uuid.UUID(meta["project_id"])
     org_id = uuid.UUID(meta["org_id"])
     agent_id = uuid.UUID(meta["agent_id"])
@@ -234,7 +235,7 @@ async def _run(upload_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                 "No se detectaron conversaciones. El CSV debe tener columnas: "
                 "conversation_id, role, content, timestamp."
             ),
-            finished_at=datetime.now(timezone.utc),
+            finished_at=datetime.now(UTC),
         )
         return {"upload_id": str(upload_id), "parsed_conversations": 0}
 
@@ -244,7 +245,7 @@ async def _run(upload_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         status="processing",
         rows_total=len(parsed),
         rows_processed=0,
-        started_at=datetime.now(timezone.utc),
+        started_at=datetime.now(UTC),
     )
 
     summary = await process_conversations(
@@ -261,7 +262,7 @@ async def _run(upload_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         status="completed",
         rows_processed=summary["new_conversations"]
         + summary["duplicate_conversations"],
-        finished_at=datetime.now(timezone.utc),
+        finished_at=datetime.now(UTC),
         # Limpia el CSV crudo: ya se procesó, no hace falta guardar el blob.
         raw_content=None,
     )
@@ -276,26 +277,27 @@ async def _run_and_dispose(upload_id: uuid.UUID, org_id: uuid.UUID) -> dict:
     # at the end so pooled asyncpg connections don't leak across loops.
     try:
         return await _run(upload_id, org_id)
-    except Exception as exc:
-        # Sin este handler, cualquier excepción antes de marcar "processing"
-        # (p.ej. el CSV no está en Storage) dejaba el upload pegado en "pending"
-        # para siempre. Marcamos "failed" con el error y re-lanzamos para que
-        # Celery lo registre como FAILURE.
-        logger.exception("[UPLOADS] process_upload falló upload=%s", upload_id)
+    except Exception:
+        # DB exceptions can contain the entire batch, including unredacted messages.
+        # Keep their values and tracebacks out of logs, Celery results and the UI.
+        logger.error("[UPLOADS] process_upload falló upload=%s", upload_id)
         try:
             await _set_upload_status(
                 upload_id,
                 org_id,
                 status="failed",
-                error_message=str(exc)[:1000],
-                finished_at=datetime.now(timezone.utc),
+                error_message=_UPLOAD_ERROR,
+                finished_at=datetime.now(UTC),
             )
         except Exception:
-            # No ocultar el error original si el UPDATE de status también falla.
-            logger.exception("[UPLOADS] no se pudo marcar failed upload=%s", upload_id)
-        raise
+            logger.error("[UPLOADS] no se pudo marcar failed upload=%s", upload_id)
     finally:
-        await engine.dispose()
+        try:
+            await engine.dispose()
+        except Exception:
+            logger.error("[UPLOADS] no se pudo cerrar el pool upload=%s", upload_id)
+    # Raise outside the handler so Celery cannot traverse the original exception.
+    raise RuntimeError(_UPLOAD_ERROR)
 
 
 @celery_app.task(name="app.workers.processor.process_upload", bind=True)

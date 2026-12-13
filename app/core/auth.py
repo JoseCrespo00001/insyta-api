@@ -16,12 +16,14 @@ If `org_id` is absent we 403 — a token without an org cannot scope RLS.
 from __future__ import annotations
 
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Annotated
 
 import httpx
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import jwt
 from jose.exceptions import JWTError
@@ -119,10 +121,21 @@ class TokenIdentity:
 
     user_id: str
     email: str
+    email_verified: bool = False
+    full_name: str | None = None
+
+
+def _display_name(metadata: object) -> str | None:
+    """User-editable metadata is display text only, never an authorization signal."""
+    name = metadata.get("full_name") if isinstance(metadata, dict) else None
+    if not isinstance(name, str):
+        return None
+    visible = "".join(" " if unicodedata.category(c).startswith("C") else c for c in name)
+    return " ".join(visible.split())[:200].rstrip() or None
 
 
 async def _resolve_org_from_db(
-    supabase_user_id: str,
+    supabase_user_id: str, selected: uuid.UUID | None = None,
 ) -> tuple[uuid.UUID, list[uuid.UUID]] | None:
     """Look up the user's org by their Supabase id when the JWT has no org_id
     claim. The `users` table is not under RLS so a plain session works. Returns
@@ -137,7 +150,8 @@ async def _resolve_org_from_db(
             row = (
                 await session.execute(
                     select(User.org_id, User.allowed_project_ids).where(
-                        User.supabase_user_id == supabase_user_id
+                        User.supabase_user_id == supabase_user_id,
+                        User.org_id == selected if selected else User.is_primary.is_(True),
                     )
                 )
             ).one_or_none()
@@ -168,7 +182,10 @@ def _parse_uuid_list(value: object) -> list[uuid.UUID]:
     return out
 
 
-async def get_current_user(token: str | None = Depends(oauth2_scheme)) -> CurrentUser:
+async def get_current_user(
+    token: str | None = Depends(oauth2_scheme),
+    selected_org: Annotated[str | None, Header(alias="X-Insyta-Org")] = None,
+) -> CurrentUser:
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -192,9 +209,14 @@ async def get_current_user(token: str | None = Depends(oauth2_scheme)) -> Curren
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token missing required claims (sub/email)",
         )
-    if not org_id_str:
-        # No org claim — resolve it from the users table (provisioned at signup).
-        resolved = await _resolve_org_from_db(str(user_id))
+    if selected_org is not None or not org_id_str:
+        try:
+            selected = uuid.UUID(selected_org) if selected_org is not None else None
+        except ValueError as exc:
+            raise HTTPException(403, "Organización no disponible.") from exc
+        resolved = await _resolve_org_from_db(str(user_id), selected)
+        if selected is not None and resolved is None:
+            raise HTTPException(403, "Organización no disponible.")
         if resolved is None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -259,4 +281,17 @@ async def get_token_identity(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token missing required claims (sub/email)",
         )
-    return TokenIdentity(user_id=str(user_id), email=str(email))
+    return TokenIdentity(
+        user_id=str(user_id),
+        email=str(email),
+        full_name=_display_name(claims.get("user_metadata")),
+        # Only issuer-controlled claims may confirm the email.
+        email_verified=claims.get("email_verified") is True and not claims.get("is_anonymous"),
+    )
+
+
+def has_project_access(user, project_id: uuid.UUID) -> bool:
+    """Call after checking the user's organization against the project."""
+    return user.role in {"owner", "admin"} or project_id in _parse_uuid_list(
+        user.allowed_project_ids
+    )

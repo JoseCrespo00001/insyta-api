@@ -16,7 +16,8 @@ _openai: ContextVar[str | None] = ContextVar("openai_key", default=None)
 _deepseek: ContextVar[str | None] = ContextVar("deepseek_key", default=None)
 
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
-DEEPSEEK_MODEL = "deepseek-chat"
+DEEPSEEK_MODEL = "deepseek-flash"
+DEEPSEEK_OPTIONS = {"thinking": {"type": "disabled"}}
 
 
 def set_llm_keys(
@@ -25,12 +26,10 @@ def set_llm_keys(
     openai: str | None = None,
     deepseek: str | None = None,
 ) -> None:
-    if anthropic:
-        _anthropic.set(anthropic)
-    if openai:
-        _openai.set(openai)
-    if deepseek:
-        _deepseek.set(deepseek)
+    # Reemplazar la configuración completa al pasar a otra organización.
+    _anthropic.set(anthropic)
+    _openai.set(openai)
+    _deepseek.set(deepseek)
 
 
 def get_anthropic_key() -> str | None:

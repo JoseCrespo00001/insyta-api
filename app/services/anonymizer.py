@@ -196,6 +196,10 @@ def anonymize(text: str) -> AnonymizationResult:
     if not text:
         return AnonymizationResult(text=text)
 
+    return _ner(_regex(text))
+
+
+def _regex(text: str) -> AnonymizationResult:
     replacements: dict[str, str] = {}
 
     def _sub(kind: str):
@@ -232,6 +236,30 @@ def anonymize(text: str) -> AnonymizationResult:
 
     out = DNI.sub(_dni_repl, out)
 
+    return AnonymizationResult(text=out, replacements=replacements)
+
+
+def anonymize_batch(texts: list[str]) -> list[str]:
+    """Apply the same regex and NER stages with bounded spaCy batches."""
+    engine = _get_presidio()
+    if engine is None or len(texts) < 4:
+        return [anonymize(text).text for text in texts]
+    prepared = [_regex(text) for text in texts]
+    try:
+        stream = engine.nlp_engine.process_batch(
+            [item.text for item in prepared], language="es", batch_size=64
+        )
+        return [
+            _ner(item, artifacts).text
+            for item, (_, artifacts) in zip(prepared, stream, strict=True)
+        ]
+    except Exception:
+        logger.warning("[ANONYMIZER] Batch unavailable, using per-message analysis")
+        return [anonymize(text).text for text in texts]
+
+
+def _ner(result: AnonymizationResult, artifacts=None) -> AnonymizationResult:
+    out, replacements = result.text, result.replacements
     # Layer 2: Presidio NER on the regex-redacted text. Skipping if engine
     # unavailable keeps tests fast in environments without spaCy models.
     engine = _get_presidio()
@@ -240,11 +268,12 @@ def anonymize(text: str) -> AnonymizationResult:
             results = engine.analyze(
                 text=out,
                 language="es",
+                nlp_artifacts=artifacts,
                 entities=list(PRESIDIO_KIND_MAP.keys()),
                 score_threshold=PRESIDIO_MIN_SCORE,
             )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[ANONYMIZER] Presidio analyze failed: %s", exc)
+        except Exception:  # noqa: BLE001
+            logger.warning("[ANONYMIZER] Presidio analyze failed")
             results = []
 
         # Compute the set of character ranges that already hold a regex token

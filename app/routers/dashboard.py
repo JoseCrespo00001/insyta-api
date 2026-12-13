@@ -19,30 +19,32 @@ from app.models import (
     Evaluation,
     Flow,
     Improvement,
+    Message,
     MessageEvaluation,
     Project,
+)
+from app.services.report_metrics import (
+    quality_summary_query,
+    rounded_metric,
+    satisfaction_distribution,
 )
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["dashboard"])
-
-_SATISFACTION_BUCKETS = {5: "satisfecho", 4: "satisfecho", 3: "neutral"}
+_tenant_session = Depends(get_db_with_tenant_context)
 
 
 @router.get("/dashboard", response_model=dict)
 async def get_dashboard(
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
 ) -> dict:
     # --- Overview KPIs (org-wide) ---
-    conv_evaluated = (
-        await session.execute(select(func.count(Evaluation.id)))
-    ).scalar_one()
-    avg_score = (
+    aggregate = (
         await session.execute(
-            select(func.avg(Evaluation.score)).where(Evaluation.score.isnot(None))
+            quality_summary_query().add_columns(func.count(Evaluation.id).label("evaluated"))
         )
-    ).scalar_one()
+    ).one()
     audits_run = (await session.execute(select(func.count(Audit.id)))).scalar_one()
     improvements_applied = (
         await session.execute(
@@ -55,15 +57,15 @@ async def get_dashboard(
         )
     ).scalar_one()
 
-    # Satisfaction buckets across all evaluations.
-    sat_rows = (await session.execute(select(Evaluation.satisfaction))).scalars().all()
-    satisfaction = {"satisfecho": 0, "neutral": 0, "insatisfecho": 0}
-    for s in sat_rows:
-        satisfaction[_SATISFACTION_BUCKETS.get(s or 0, "insatisfecho")] += 1
+    sat_rows = await session.scalars(
+        select(Evaluation.satisfaction).where(Evaluation.is_adversarial.is_(False))
+    )
+    satisfaction = satisfaction_distribution(list(sat_rows))
 
     overview = {
-        "conversationsEvaluated": int(conv_evaluated or 0),
-        "avgScore": round(avg_score) if avg_score is not None else None,
+        "conversationsEvaluated": aggregate.evaluated,
+        "scoredConversations": aggregate.scored,
+        "avgScore": rounded_metric(aggregate.avg_score),
         "auditsRun": int(audits_run or 0),
         "improvementsApplied": int(improvements_applied or 0),
         "suggestionsOpen": int(suggestions_open or 0),
@@ -97,11 +99,22 @@ async def get_dashboard(
         )
     ).scalar_one()
 
-    # Potencial de cliente / no resueltas (nivel conversación).
+    # An open opportunity must reference a customer turn of this same conversation.
+    intent_message = (
+        select(Message.id)
+        .where(
+            Message.conversation_id == Evaluation.conversation_id,
+            Message.org_id == Evaluation.org_id,
+            Message.project_id == Evaluation.project_id,
+            Message.role == "user",
+            Message.public_id == Evaluation.rubric["evidence"]["intent"].as_string(),
+        )
+        .exists()
+    )
     leads = (
         await session.execute(
             select(func.count(Evaluation.id)).where(
-                Evaluation.resolution.is_(True), Evaluation.satisfaction >= 4
+                Evaluation.is_adversarial.is_(False), intent_message
             )
         )
     ).scalar_one()
@@ -128,6 +141,7 @@ async def get_dashboard(
         "flaggedMessages": int(flagged_messages or 0),
         "conversationsWithIssues": int(conversations_with_issues or 0),
         "leads": int(leads or 0),
+        "leadCriteria": "intent",
         "unresolved": int(unresolved or 0),
         "issuesByType": issues_by_type,
         "topics": topics,
@@ -141,13 +155,9 @@ async def get_dashboard(
     )
     project_summaries = []
     for p in projects:
-        score = (
-            await session.execute(
-                select(func.avg(Evaluation.score)).where(
-                    Evaluation.project_id == p.id, Evaluation.score.isnot(None)
-                )
-            )
-        ).scalar_one()
+        project_quality = (
+            await session.execute(quality_summary_query().where(Evaluation.project_id == p.id))
+        ).one()
         conv_count = (
             await session.execute(
                 select(func.count(Conversation.id)).where(
@@ -183,7 +193,8 @@ async def get_dashboard(
             {
                 "publicId": p.public_id,
                 "name": p.name,
-                "score": round(score) if score is not None else None,
+                "score": rounded_metric(project_quality.avg_score),
+                "scoredConversations": project_quality.scored,
                 "conversations": int(conv_count or 0),
                 "flujos": int(flow_count or 0),
                 "suggestionsOpen": int(open_sugg or 0),

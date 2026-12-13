@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 
 class RubricDimension(BaseModel):
@@ -50,11 +50,23 @@ class RubricResponse(BaseModel):
     requiere_revision_humana: bool = False
 
 
+class EvidenceTurns(BaseModel):
+    """Only sequence numbers travel to the judge. The worker resolves public ids."""
+
+    intent: StrictInt | None = None
+    tone: StrictInt | None = None
+    frustration: StrictInt | None = None
+    satisfaction: StrictInt | None = None
+    resolution: StrictInt | None = None
+    policy: StrictInt | None = None
+
+
 class EvaluationResponse(BaseModel):
     """Strict shape we expect Claude/OpenAI to emit."""
 
     model_config = ConfigDict(extra="forbid")
 
+    evidence: EvidenceTurns | None = None
     score: int = Field(..., ge=0, le=100)
     resolution: bool
     satisfaction: int = Field(..., ge=1, le=5)

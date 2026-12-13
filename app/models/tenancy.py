@@ -23,6 +23,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     false,
+    true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -319,8 +320,9 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "users"
 
     public_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
-    supabase_user_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
-    email: Mapped[str] = mapped_column(String(254), nullable=False, unique=True)
+    supabase_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    email: Mapped[str] = mapped_column(String(254), nullable=False)
+    is_primary: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=true())
     full_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     org_id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True),
@@ -336,7 +338,31 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="user_role_enum",
         ),
         Index("ix_users_org_id", "org_id"),
+        UniqueConstraint("org_id", "email"),
+        UniqueConstraint("org_id", "supabase_user_id"),
+        Index(
+            "uq_users_primary_identity",
+            "supabase_user_id",
+            unique=True,
+            postgresql_where=is_primary,
+        ),
     )
+
+
+class ProjectInvitation(Base):
+    __tablename__ = "project_invitations"
+
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    inviter_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    email: Mapped[str] = mapped_column(String(254))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_project_invitations_project_id_email", "project_id", "email"),)
 
 
 # Relationships are kept light to avoid implicit eager loading; downstream

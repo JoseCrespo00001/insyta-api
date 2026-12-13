@@ -8,9 +8,10 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.core.auth import CurrentUser, get_current_user
-from app.core.db import async_session_factory
+from app.core.auth import CurrentUser, _parse_uuid_list, get_current_user
+from app.core.db import tenant_txn
 from app.models import Organization, User
 
 router = APIRouter(prefix="/api/v1", tags=["me"])
@@ -31,22 +32,26 @@ class MeResponse(BaseModel):
 @router.get("/me", response_model=MeResponse)
 async def me(current_user: CurrentUser = Depends(get_current_user)) -> MeResponse:
     full_name: str | None = None
-    role = "owner"
+    role = "unknown"
+    projects = current_user.allowed_project_ids
     org_name: str | None = None
-    # Enrich from the DB (users/organizations are queried pre-tenant). Best-effort:
-    # if the DB is unavailable we still return the claim-based identity.
+    # Organization names are protected by RLS. Claims alone never imply ownership.
     try:
-        async with async_session_factory() as session:
+        async with tenant_txn(current_user.org_id) as session:
             row = (
                 await session.execute(
-                    select(User.full_name, User.role, Organization.name)
+                    select(User.full_name, User.role, User.allowed_project_ids, Organization.name)
                     .join(Organization, Organization.id == User.org_id)
-                    .where(User.supabase_user_id == current_user.user_id)
+                    .where(
+                        User.supabase_user_id == current_user.user_id,
+                        User.org_id == current_user.org_id,
+                    )
                 )
             ).one_or_none()
             if row is not None:
                 full_name, role, org_name = row.full_name, row.role, row.name
-    except Exception:
+                projects = _parse_uuid_list(row.allowed_project_ids)
+    except (SQLAlchemyError, OSError):
         pass
 
     return MeResponse(
@@ -56,5 +61,5 @@ async def me(current_user: CurrentUser = Depends(get_current_user)) -> MeRespons
         org_id=current_user.org_id,
         org_name=org_name,
         role=role,
-        allowed_project_ids=current_user.allowed_project_ids,
+        allowed_project_ids=projects,
     )

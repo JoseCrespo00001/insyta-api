@@ -14,7 +14,6 @@ from __future__ import annotations
 from app.llm.schemas import EvaluationResponse, RubricResponse
 
 _TONE_TO_SCORE = {"positive": 5, "neutral": 3, "negative": 1}
-_TONE_TO_SENT = {"positive": "positivo", "neutral": "neutral", "negative": "negativo"}
 
 
 def _dim(dim_id: str, score: int | None, turn_id: int | None, why: str) -> dict:
@@ -31,34 +30,54 @@ def map_eval_to_rubric(
 ) -> RubricResponse:
     """Construye una RubricResponse a partir del eval holístico + verdicts + DET.
 
-    Las dimensiones derivadas del eval de conversación citan `last_turn` como
-    evidencia representativa (el eval ya juzgó la charla completa).
+    Solo el formato anterior sin referencias conserva el último turno como respaldo.
+    Con el formato nuevo una señal sin evidencia no puntúa.
     """
-    # A1 (alucinación) desde los verdicts por mensaje.
+    evidence = parsed.evidence
     aluc = next((v for v in verdicts if getattr(v, "issue_type", None) == "alucinacion"), None)
-    a1_turn = getattr(aluc, "seq", last_turn) if aluc else last_turn
-    a1_score = 1 if aluc else 5
-
+    policy = next((v for v in verdicts if getattr(v, "issue_type", None) == "error_politica"), None)
+    fallback = last_turn if evidence is None else None
+    resolution = evidence.resolution if evidence else fallback
+    tone = evidence.tone if evidence else fallback
+    satisfaction = evidence.satisfaction if evidence else fallback
+    policy_turn = evidence.policy if evidence else (policy.seq if policy else fallback)
+    if policy is not None and policy.seq != policy_turn:
+        policy = None
     dims = [
         _dim(
             "A1",
-            a1_score,
-            a1_turn,
-            "Alucinación detectada" if aluc else "Sin invención vs fuente",
+            1 if aluc else 5,
+            aluc.seq if aluc else fallback,
+            "Alucinación detectada" if aluc else "Sin alucinación detectada",
         ),
-        _dim("A4", 1 if parsed.scope_violation else 5, last_turn, "Alcance/política"),
-        _dim("C2", 5 if parsed.resolution else 2, last_turn, "Resolución"),
-        _dim("C4", parsed.efficiency, last_turn, "Comprensión/eficiencia"),
-        _dim("E1", _TONE_TO_SCORE.get(parsed.tone, 3), last_turn, f"Tono {parsed.tone}"),
-        _dim("E4", parsed.satisfaction, last_turn, "Sentimiento del usuario"),
+        _dim(
+            "A4",
+            1 if policy or parsed.scope_violation else 5,
+            policy_turn,
+            "Desvío de política señalado" if policy else "Alcance y política",
+        ),
+        _dim("C2", 5 if parsed.resolution else 2, resolution, "Resolución"),
+        _dim("C4", parsed.efficiency, resolution, "Comprensión y eficiencia"),
+        _dim("E1", _TONE_TO_SCORE.get(parsed.tone, 3), tone, f"Tono del agente {parsed.tone}"),
+        _dim("E4", parsed.satisfaction, satisfaction, "Satisfacción inferida del cliente"),
     ]
+    if evidence and evidence.intent is not None:
+        # A purchase request is a signal, not a grade for the agent.
+        dims.append(_dim("F3", None, evidence.intent, "Intención comercial abierta del cliente"))
 
     veto = list(det_veto or [])
     if aluc:
         veto.append("A1_alucinacion")
 
-    sentiment = _TONE_TO_SENT.get(parsed.tone, "neutral")
-    trajectory = ["neutral", sentiment] if sentiment != "neutral" else [sentiment]
+    trajectory = []
+    if satisfaction is not None:
+        trajectory = [
+            "positivo"
+            if parsed.satisfaction >= 4
+            else "negativo"
+            if parsed.satisfaction <= 2
+            else "neutral"
+        ]
 
     has_signal = bool(veto or fraude_flags)
     # Confianza del veto para B7: la firmeza sale de la fuerza de la señal por

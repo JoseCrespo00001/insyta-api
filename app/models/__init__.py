@@ -13,6 +13,7 @@ from app.models.flows import Flow
 from app.models.improvements import Improvement, ImprovementConversation
 from app.models.notifications import Notification
 from app.models.reputation import AgentReputation, UserReputation
+from app.models.reviews import ReviewBoard, ReviewCard, ReviewEntry
 from app.models.supervisors import Supervisor
 from app.models.tenancy import (
     Agent,
@@ -21,6 +22,7 @@ from app.models.tenancy import (
     Message,
     Organization,
     Project,
+    ProjectInvitation,
     User,
 )
 from app.models.uploads import Upload
@@ -42,6 +44,10 @@ __all__ = [
     "Notification",
     "Organization",
     "Project",
+    "ProjectInvitation",
+    "ReviewBoard",
+    "ReviewCard",
+    "ReviewEntry",
     "Supervisor",
     "Upload",
     "User",

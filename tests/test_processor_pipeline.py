@@ -40,11 +40,9 @@ async def test_run_creates_conversations_and_messages(monkeypatch):
     if not await _db_available() or not CSV_PATH.exists():
         pytest.skip("DB unavailable or CSV fixture missing")
 
-    # processor uses the module-level async_session_factory bound to DATABASE_URL.
-    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
-
     eng = create_async_engine(TEST_DATABASE_URL, pool_pre_ping=True)
     factory = async_sessionmaker(eng, expire_on_commit=False)
+    monkeypatch.setattr("app.core.db.async_session_factory", factory)
 
     org_id = uuid.uuid4()
     proj_id = uuid.uuid4()

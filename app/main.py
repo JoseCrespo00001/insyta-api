@@ -18,9 +18,11 @@ from app.routers import (
     flows,
     health,
     improvements,
+    invitations,
     me,
     notifications,
     projects,
+    reviews,
     score,
     supervisors,
     uploads,
@@ -69,6 +71,7 @@ OPENAPI_TAGS = [
         "name": "improvements",
         "description": "Mejoras sugeridas a partir de las auditorías.",
     },
+    {"name": "reviews", "description": "Reparto, traspasos y notas de revisión por auditoría."},
     {"name": "dashboard", "description": "Métricas agregadas del tenant."},
     {"name": "settings", "description": "API keys de proveedor LLM (cifradas Fernet)."},
 ]
@@ -219,6 +222,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(invitations.router)
     app.include_router(me.router)
     app.include_router(projects.router)
     app.include_router(conversations.router)
@@ -227,6 +231,7 @@ def create_app() -> FastAPI:
     app.include_router(flows.router)
     app.include_router(supervisors.router)
     app.include_router(audits.router)
+    app.include_router(reviews.router)
     app.include_router(clients.router)
     app.include_router(improvements.router)
     app.include_router(notifications.router)

@@ -21,11 +21,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import CurrentUser, get_current_user
 from app.core.db import get_db_with_tenant_context
 from app.models import Agent, Conversation, Evaluation, Project
+from app.services.report_metrics import quality_summary_query, rounded_metric
 from app.services.soft_delete import soft_delete_project
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["projects"])
+_tenant_session = Depends(get_db_with_tenant_context)
+_identity = Depends(get_current_user)
 
 
 def _slugify(value: str) -> str:
@@ -41,9 +44,7 @@ class ProjectCreate(BaseModel):
     )
 
     name: str = Field(..., min_length=1, max_length=200)
-    slug: str | None = Field(
-        default=None, max_length=64, pattern=r"^[a-z0-9][a-z0-9-]*$"
-    )
+    slug: str | None = Field(default=None, max_length=64, pattern=r"^[a-z0-9][a-z0-9-]*$")
     description: str | None = Field(default=None, max_length=2000)
 
 
@@ -61,10 +62,9 @@ class ProjectListItem(BaseModel):
     agent_count: int = Field(serialization_alias="agentCount")
     conversation_count: int = Field(serialization_alias="conversationCount")
     score: int | None
+    scored_conversations: int = Field(serialization_alias="scoredConversations")
     updated_at: str = Field(serialization_alias="updatedAt")
-    company_context: str | None = Field(
-        default=None, serialization_alias="companyContext"
-    )
+    company_context: str | None = Field(default=None, serialization_alias="companyContext")
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -79,58 +79,52 @@ class ProjectUpdate(BaseModel):
 
 @router.get("/projects", response_model=list[ProjectListItem])
 async def list_projects(
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
 ) -> list[ProjectListItem]:
     projects = (
-        (await session.execute(select(Project).order_by(Project.created_at.desc())))
-        .scalars()
-        .all()
+        (await session.execute(select(Project).order_by(Project.created_at.desc()))).scalars().all()
     )
-    out: list[ProjectListItem] = []
-    for p in projects:
-        agent_count = (
-            await session.execute(
-                select(func.count(Agent.id)).where(Agent.project_id == p.id)
-            )
-        ).scalar_one()
-        conv_count = (
-            await session.execute(
-                select(func.count(Conversation.id)).where(
-                    Conversation.project_id == p.id
-                )
-            )
-        ).scalar_one()
-        avg = (
-            await session.execute(
-                select(func.avg(Evaluation.score)).where(
-                    Evaluation.project_id == p.id, Evaluation.score.isnot(None)
-                )
-            )
-        ).scalar_one()
-        out.append(
-            ProjectListItem(
-                public_id=p.public_id,
-                name=p.name,
-                agent_count=int(agent_count or 0),
-                conversation_count=int(conv_count or 0),
-                score=round(avg) if avg is not None else None,
-                updated_at=p.updated_at.isoformat(),
-                company_context=p.company_context,
+    return [await _project_item(session, project) for project in projects]
+
+
+async def _project_item(session: AsyncSession, project: Project) -> ProjectListItem:
+    # Use the same aggregates for the list and the result of a metadata edit.
+    row = (
+        await session.execute(
+            quality_summary_query()
+            .where(Evaluation.project_id == project.id)
+            .add_columns(
+                select(func.count(Agent.id))
+                .where(Agent.project_id == project.id)
+                .scalar_subquery()
+                .label("agents"),
+                select(func.count(Conversation.id))
+                .where(Conversation.project_id == project.id)
+                .scalar_subquery()
+                .label("conversations"),
             )
         )
-    return out
+    ).one()
+    return ProjectListItem(
+        public_id=project.public_id,
+        name=project.name,
+        agent_count=row.agents,
+        conversation_count=row.conversations,
+        score=rounded_metric(row.avg_score),
+        scored_conversations=row.scored,
+        updated_at=project.updated_at.isoformat(),
+        company_context=project.company_context,
+    )
 
 
 @router.patch("/projects/{project_public_id}", response_model=ProjectListItem)
 async def update_project(
     project_public_id: str,
     payload: ProjectUpdate,
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
 ) -> ProjectListItem:
     project = (
-        await session.execute(
-            select(Project).where(Project.public_id == project_public_id)
-        )
+        await session.execute(select(Project).where(Project.public_id == project_public_id))
     ).scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -142,29 +136,20 @@ async def update_project(
     if "company_context" in data:
         project.company_context = data["company_context"]
     await session.flush()
-    return ProjectListItem(
-        public_id=project.public_id,
-        name=project.name,
-        agent_count=0,
-        conversation_count=0,
-        score=None,
-        updated_at=project.updated_at.isoformat(),
-        company_context=project.company_context,
-    )
+    await session.refresh(project, ["updated_at"])
+    return await _project_item(session, project)
 
 
 @router.delete("/projects/{project_public_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_project(
     project_public_id: str,
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
 ) -> None:
     """Soft-delete del proyecto y todo lo suyo (agentes, conversaciones, flujos,
     auditorías, uploads, mejoras): setea is_deleted=True en toda la cascada. No
     borra filas — la data queda en la DB y las lecturas la filtran."""
     project_id = (
-        await session.execute(
-            select(Project.id).where(Project.public_id == project_public_id)
-        )
+        await session.execute(select(Project.id).where(Project.public_id == project_public_id))
     ).scalar_one_or_none()
     if project_id is None:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -179,9 +164,11 @@ async def delete_project(
 )
 async def create_project(
     payload: ProjectCreate,
-    current_user: CurrentUser = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    current_user: CurrentUser = _identity,
+    session: AsyncSession = _tenant_session,
 ) -> ProjectCreateResponse:
+    if session.info.get("member_role") in {"member", "editor", "viewer"}:
+        raise HTTPException(status_code=403, detail="Solo administración puede crear proyectos")
     slug = payload.slug or _slugify(payload.name)
     public_id = f"proj_{uuid.uuid4().hex[:24]}"
 

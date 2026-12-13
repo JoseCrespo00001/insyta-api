@@ -16,7 +16,8 @@ import uuid
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import TokenIdentity, get_token_identity
 from app.core.db import async_session_factory
@@ -26,6 +27,7 @@ from app.models import Organization, User
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
+_identity = Depends(get_token_identity)
 
 
 class BootstrapResponse(BaseModel):
@@ -40,23 +42,45 @@ def _slugify(value: str) -> str:
     return slug[:48] or f"org-{uuid.uuid4().hex[:8]}"
 
 
+async def lock_identity(session: AsyncSession, subject: str) -> None:
+    # Serialize sign-in bootstrap and invitation acceptance for the same subject.
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:subject, 0))"),
+        {"subject": subject},
+    )
+
+
 @router.post("/bootstrap", response_model=BootstrapResponse)
 @limiter.limit("10/minute")  # signup abierto: frena bootstraps masivos por IP
 async def bootstrap(
     request: Request,
-    identity: TokenIdentity = Depends(get_token_identity),
+    identity: TokenIdentity = _identity,
 ) -> BootstrapResponse:
     async with async_session_factory() as session:
         # One transaction: read (existence) + write (create). Setting the tenant
         # GUC before the org INSERT makes the organizations RLS WITH CHECK
         # (id = current_org) pass even under FORCE RLS (Supabase, non-superuser).
         async with session.begin():
+            await lock_identity(session, identity.user_id)
             existing = (
                 await session.execute(
-                    select(User).where(User.supabase_user_id == identity.user_id)
+                    select(User).where(
+                        User.supabase_user_id == identity.user_id, User.is_primary.is_(True)
+                    )
                 )
             ).scalar_one_or_none()
             if existing is not None:
+                # Fill missing names only for this subject, including older invitations.
+                if identity.full_name:
+                    await session.execute(
+                        update(User)
+                        .where(
+                            User.supabase_user_id == identity.user_id,
+                            func.nullif(func.btrim(User.full_name), "").is_(None),
+                        )
+                        .values(full_name=identity.full_name)
+                        .execution_options(synchronize_session=False)
+                    )
                 return BootstrapResponse(
                     user_id=existing.public_id,
                     org_id=existing.org_id,
@@ -79,7 +103,7 @@ async def bootstrap(
                 public_id=f"usr_{user_id.hex[:24]}",
                 supabase_user_id=identity.user_id,
                 email=identity.email,
-                full_name=None,
+                full_name=identity.full_name,
                 org_id=org_id,
                 role="owner",
                 allowed_project_ids=[],
@@ -92,10 +116,9 @@ async def bootstrap(
             session.add(user)
 
     logger.info(
-        "[AUTH] Bootstrapped org=%s user=%s email=%s",
+        "[AUTH] Bootstrapped org=%s user=%s",
         org.public_id,
         user.public_id,
-        identity.email,
     )
     return BootstrapResponse(
         user_id=user.public_id,

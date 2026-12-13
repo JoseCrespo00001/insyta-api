@@ -63,7 +63,7 @@ def _env(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_then_me():
+async def test_bootstrap_then_me(monkeypatch):
     if not await _db_available():
         pytest.skip("DB unavailable")
     sub = f"sub-{uuid.uuid4().hex[:12]}"
@@ -72,10 +72,14 @@ async def test_bootstrap_then_me():
     headers = {"Authorization": f"Bearer {token}"}
 
     eng = create_async_engine(TEST_DATABASE_URL, pool_pre_ping=True)
+    # The app was imported before the fixture updated DATABASE_URL.
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    factory = async_sessionmaker(eng, expire_on_commit=False)
+    monkeypatch.setattr("app.core.db.async_session_factory", factory)
+    monkeypatch.setattr("app.routers.auth.async_session_factory", factory)
     try:
-        async with httpx.AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://test"
-        ) as c:
+        async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
             # Without bootstrap, /me is 403 (no org).
             r0 = await c.get("/api/v1/me", headers=headers)
             assert r0.status_code == 403
@@ -95,11 +99,11 @@ async def test_bootstrap_then_me():
             r3 = await c.get("/api/v1/me", headers=headers)
             assert r3.status_code == 200
             assert r3.json()["orgId"] == org_id
+            assert r3.json()["role"] == "owner"
+            assert r3.json()["orgName"]
     finally:
         async with eng.begin() as conn:
-            await conn.execute(
-                text("DELETE FROM users WHERE supabase_user_id = :s"), {"s": sub}
-            )
+            await conn.execute(text("DELETE FROM users WHERE supabase_user_id = :s"), {"s": sub})
             await conn.execute(
                 text(
                     "DELETE FROM organizations WHERE id IN "

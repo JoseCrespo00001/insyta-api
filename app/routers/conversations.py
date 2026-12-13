@@ -14,24 +14,31 @@ from __future__ import annotations
 import base64
 import logging
 import uuid
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import CurrentUser, get_current_user, has_project_access
 from app.core.db import get_db_with_tenant_context
 from app.models import (
+    Audit,
+    AuditConversation,
     Conversation,
     Evaluation,
     Message,
     MessageEvaluation,
     Project,
+    ReviewCard,
     Upload,
+    User,
 )
 from app.services.report_format import eval_to_camel
 from app.services.report_metrics import (
     is_phone_like,
+    needs_intervention,
     satisfaction_bucket,
     visible_score,
 )
@@ -180,7 +187,22 @@ async def list_project_conversations(
     return ConversationsPage(items=items, next_cursor=next_cursor)
 
 
+class GlobalReview(BaseModel):
+    audit_id: str
+    id: str
+    stage: Literal["todo", "doing", "done"]
+    version: int
+    assignee_name: str | None
+    can_move: bool
+    needs_intervention: bool | None
+    score: int | None
+    topic: str | None
+
+
 class GlobalGroupConv(BaseModel):
+    platform: str
+    started_at: str | None
+    review: GlobalReview | None
     public_id: str
     external_id: str
     contact_name: str | None = None
@@ -192,6 +214,7 @@ class GlobalGroupConv(BaseModel):
 
 
 class GlobalUploadGroup(BaseModel):
+    project_id: str
     id: str
     project_name: str
     filename: str
@@ -212,82 +235,189 @@ def _display(contact_name: str | None, external_id: str) -> str:
     return client_pseudonym(external_id)
 
 
+def _global_query(org_id: uuid.UUID):
+    # Rank links before joining the card: a new run has its own virtual todo,
+    # even if the previous review was closed and the new one has no row yet.
+    latest = (
+        select(
+            AuditConversation.id.label("link_id"),
+            AuditConversation.conversation_id,
+            AuditConversation.project_id,
+            AuditConversation.audit_id,
+            Audit.public_id.label("audit_public_id"),
+            AuditConversation.evaluation_snapshot,
+            func.row_number()
+            .over(
+                partition_by=AuditConversation.conversation_id,
+                order_by=(Audit.created_at.desc(), Audit.id.desc()),
+            )
+            .label("position"),
+        )
+        .select_from(AuditConversation)
+        .join(
+            Audit,
+            (Audit.id == AuditConversation.audit_id)
+            & (Audit.project_id == AuditConversation.project_id)
+            & (Audit.org_id == AuditConversation.org_id),
+        )
+        .where(AuditConversation.org_id == org_id, Audit.status == "active")
+        .subquery("latest")
+    )
+    critical = (
+        select(MessageEvaluation.id)
+        .where(
+            MessageEvaluation.org_id == Conversation.org_id,
+            MessageEvaluation.project_id == Conversation.project_id,
+            MessageEvaluation.conversation_id == Conversation.id,
+            MessageEvaluation.audit_id == latest.c.audit_id,
+            MessageEvaluation.severity.in_(("critica", "alta")),
+        )
+        .correlate(Conversation, latest)
+        .exists()
+    )
+    snapshot = latest.c.evaluation_snapshot
+    return (
+        select(
+            Project.public_id.label("project_public_id"),
+            Project.name.label("project_name"),
+            Upload.public_id.label("upload_public_id"),
+            Upload.filename,
+            func.coalesce(Upload.created_at, Conversation.created_at).label("loaded_at"),
+            Conversation.public_id,
+            Conversation.project_id,
+            Conversation.platform,
+            Conversation.started_at,
+            Conversation.external_id,
+            Conversation.contact_name,
+            Conversation.preview,
+            Conversation.message_count,
+            Evaluation.score,
+            Evaluation.score_final,
+            Evaluation.satisfaction,
+            Evaluation.resolution,
+            latest.c.link_id,
+            latest.c.audit_public_id,
+            snapshot["score"].as_integer().label("run_score"),
+            snapshot["score_final"].as_integer().label("run_score_final"),
+            snapshot["topic"].as_string().label("topic"),
+            snapshot["satisfaction"].as_integer().label("run_satisfaction"),
+            snapshot["resolution"].as_boolean().label("run_resolution"),
+            snapshot["has_veto"].as_boolean().label("has_veto"),
+            snapshot["requiere_revision_humana"].as_boolean().label("needs_review"),
+            snapshot["segment"].as_string().label("segment"),
+            critical.label("critical"),
+            ReviewCard.stage,
+            ReviewCard.version,
+            User.public_id.label("assignee_id"),
+            User.full_name,
+            User.role,
+            User.allowed_project_ids,
+            User.supabase_user_id.label("assignee_sub"),
+        )
+        .select_from(Conversation)
+        .join(
+            Project,
+            (Project.id == Conversation.project_id) & (Project.org_id == Conversation.org_id),
+        )
+        .outerjoin(
+            Upload,
+            (Upload.id == Conversation.upload_id)
+            & (Upload.project_id == Conversation.project_id)
+            & (Upload.org_id == Conversation.org_id),
+        )
+        .outerjoin(
+            latest,
+            (latest.c.conversation_id == Conversation.id)
+            & (latest.c.project_id == Conversation.project_id)
+            & (latest.c.position == 1),
+        )
+        .outerjoin(
+            ReviewCard,
+            (ReviewCard.link_id == latest.c.link_id)
+            & (ReviewCard.org_id == Conversation.org_id)
+            & (ReviewCard.project_id == Conversation.project_id),
+        )
+        .outerjoin(
+            User, (User.public_id == ReviewCard.assignee_id) & (User.org_id == Conversation.org_id)
+        )
+        .outerjoin(
+            Evaluation,
+            (Evaluation.conversation_id == Conversation.id)
+            & (Evaluation.project_id == Conversation.project_id)
+            & (Evaluation.org_id == Conversation.org_id)
+            & latest.c.link_id.is_(None),
+        )
+        .where(
+            Conversation.org_id == org_id, Conversation.upload_id.is_(None) | Upload.id.is_not(None)
+        )
+        .order_by(
+            func.coalesce(Upload.created_at, Conversation.created_at).desc(), Conversation.id.desc()
+        )
+    )
+
+
+def _global_review(row, actor_sub: str) -> GlobalReview | None:
+    if row.link_id is None:
+        return None
+    # Positive evidence is sufficient even for a historical run. Missing fields
+    # cannot establish a clean result and must never inherit another run's score.
+    alert = needs_intervention(
+        has_veto=bool(row.has_veto),
+        needs_review=bool(row.needs_review),
+        has_critical_verdict=row.critical,
+        problematic=row.segment == "problematico",
+    )
+    complete = None not in (row.has_veto, row.needs_review, row.segment)
+    assigned = bool(row.assignee_id) and has_project_access(row, row.project_id)
+    return GlobalReview(
+        audit_id=row.audit_public_id,
+        id=f"rev_{row.link_id.hex}",
+        stage=row.stage or "todo",
+        version=row.version or 0,
+        assignee_name=((row.full_name or "").strip() or row.assignee_id) if assigned else None,
+        can_move=assigned and row.assignee_sub == actor_sub,
+        needs_intervention=alert if alert or complete else None,
+        score=visible_score(row.run_score, row.run_score_final),
+        topic=row.topic,
+    )
+
+
 @router.get("/conversations", response_model=list[GlobalUploadGroup])
 async def list_all_conversations(
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    identity: Annotated[CurrentUser, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_with_tenant_context)],
 ) -> list[GlobalUploadGroup]:
-    """Conversaciones de todo el tenant agrupadas por CSV (upload) y proyecto.
-
-    Lo usa la vista global /conversations. RLS filtra por org/proyectos visibles.
-    """
-    upload_rows = (
-        await session.execute(
-            select(
-                Upload.id,
-                Upload.public_id,
-                Upload.filename,
-                Upload.created_at,
-                Project.name,
+    """Global summaries in one tenant-scoped read, without loading messages or notes."""
+    rows = await session.execute(_global_query(identity.org_id))
+    groups: dict[str, GlobalUploadGroup] = {}
+    for r in rows:
+        group_id = r.upload_public_id or f"sin-carga-{r.project_public_id}"
+        if group_id not in groups:
+            groups[group_id] = GlobalUploadGroup(
+                id=group_id,
+                project_id=r.project_public_id,
+                project_name=r.project_name,
+                filename=(r.filename or "carga.csv") if r.upload_public_id else "Sin carga",
+                loaded_at=r.loaded_at.isoformat(),
+                conversations=[],
             )
-            .join(Project, Project.id == Upload.project_id)
-            .order_by(Upload.created_at.desc())
-        )
-    ).all()
-    if not upload_rows:
-        return []
-
-    upload_ids = [r.id for r in upload_rows]
-    conv_rows = (
-        await session.execute(
-            select(
-                Conversation.upload_id,
-                Conversation.public_id,
-                Conversation.external_id,
-                Conversation.contact_name,
-                Conversation.preview,
-                Conversation.message_count,
-                Evaluation.score,
-                Evaluation.score_final,
-                Evaluation.satisfaction,
-                Evaluation.resolution,
-            )
-            .outerjoin(Evaluation, Evaluation.conversation_id == Conversation.id)
-            .where(Conversation.upload_id.in_(upload_ids))
-            .order_by(Conversation.id.desc())
-        )
-    ).all()
-
-    convs_by_upload: dict = {}
-    for r in conv_rows:
-        convs_by_upload.setdefault(r.upload_id, []).append(
+        review = _global_review(r, identity.user_id)
+        groups[group_id].conversations.append(
             GlobalGroupConv(
                 public_id=r.public_id,
-                # B5: pseudónimo + display sin PII cruda.
                 external_id=client_pseudonym(r.external_id),
                 contact_name=_display(r.contact_name, r.external_id),
                 preview=r.preview,
-                message_count=r.message_count or 0,
-                score=visible_score(r.score, r.score_final),  # B1: topeado por VETO
-                satisfaction=_sat_bucket(r.satisfaction),
-                resolved=r.resolution,
+                message_count=r.message_count,
+                platform=r.platform,
+                started_at=r.started_at.isoformat() if r.started_at else None,
+                review=review,
+                score=review.score if review else visible_score(r.score, r.score_final),
+                satisfaction=_sat_bucket(r.run_satisfaction if review else r.satisfaction),
+                resolved=r.run_resolution if review else r.resolution,
             )
         )
-
-    groups: list[GlobalUploadGroup] = []
-    for u in upload_rows:
-        convs = convs_by_upload.get(u.id, [])
-        if not convs:
-            continue
-        groups.append(
-            GlobalUploadGroup(
-                id=u.public_id,
-                project_name=u.name,
-                filename=u.filename or "carga.csv",
-                loaded_at=u.created_at.isoformat(),
-                conversations=convs,
-            )
-        )
-    return groups
+    return list(groups.values())
 
 
 @router.get(

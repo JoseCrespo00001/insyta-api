@@ -15,11 +15,13 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from app.llm.credentials import DEEPSEEK_MODEL, DEEPSEEK_OPTIONS
 from app.llm.prompts.eval_v1 import (
     PROMPT_VERSION,
     SYSTEM_PROMPT_V1,
@@ -47,11 +49,12 @@ PRICING = {
         "cache_read": Decimal("0.10"),
         "output": Decimal("1.60"),
     },
-    "deepseek-chat": {
-        "input": Decimal("0.27"),
-        "cache_write": Decimal("0.27"),
-        "cache_read": Decimal("0.07"),
-        "output": Decimal("1.10"),
+    # Peak USD/M, https://api-docs.deepseek.com/quick_start/pricing/
+    DEEPSEEK_MODEL: {
+        "input": Decimal("0.30"),
+        "cache_write": Decimal("0.30"),
+        "cache_read": Decimal("0.006"),
+        "output": Decimal("1.20"),
     },
 }
 
@@ -195,6 +198,7 @@ class OpenAIProvider:
                 resp = await client.chat.completions.create(
                     model=self.model,
                     temperature=0,
+                    extra_body=DEEPSEEK_OPTIONS if self.name == "deepseek" else None,
                     response_format={"type": "json_object"},
                     messages=[
                         {"role": "system", "content": SYSTEM_PROMPT_V1},
@@ -221,9 +225,9 @@ class OpenAIProvider:
         u = resp.usage
         input_tokens = getattr(u, "prompt_tokens", 0) or 0
         output_tokens = getattr(u, "completion_tokens", 0) or 0
-        cached = 0
-        if hasattr(u, "prompt_tokens_details"):
-            cached = getattr(u.prompt_tokens_details, "cached_tokens", 0) or 0
+        cached = getattr(u, "prompt_cache_hit_tokens", 0) or getattr(
+            getattr(u, "prompt_tokens_details", None), "cached_tokens", 0
+        ) or 0
         cost = _calc_cost(
             self.model,
             input_tokens=input_tokens,
@@ -247,7 +251,7 @@ class OpenAIProvider:
 # ---------------------------------------------------------------------------
 class DeepSeekProvider(OpenAIProvider):
     name = "deepseek"
-    model = "deepseek-chat"
+    model = DEEPSEEK_MODEL
 
     def _get_client(self):
         if self._client is None:
@@ -297,6 +301,11 @@ def _calc_cost(
         + (Decimal(cache_read) * rates["cache_read"])
         + (Decimal(output_tokens) * rates["output"])
     ) / Decimal("1000000")
+    if model == DEEPSEEK_MODEL:
+        now = datetime.now(UTC)
+        # Estimate only. The provider also applies holiday discounts.
+        if now.weekday() >= 5 or now.hour not in (1, 2, 3, 6, 7, 8, 9):
+            cost /= 2
     return cost.quantize(Decimal("0.000001"))
 
 

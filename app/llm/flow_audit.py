@@ -242,6 +242,7 @@ async def _complete(system: str, user: str, *, max_tokens: int, provider: str) -
         from app.llm.credentials import (
             DEEPSEEK_BASE_URL,
             DEEPSEEK_MODEL,
+            DEEPSEEK_OPTIONS,
             get_deepseek_key,
         )
 
@@ -252,6 +253,7 @@ async def _complete(system: str, user: str, *, max_tokens: int, provider: str) -
         try:
             resp = await client.chat.completions.create(
                 model=DEEPSEEK_MODEL,
+                extra_body=DEEPSEEK_OPTIONS,
                 max_tokens=max_tokens,
                 temperature=0,
                 messages=[

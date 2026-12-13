@@ -11,15 +11,18 @@ import csv
 import io
 import logging
 import uuid
+from datetime import datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db import get_db_with_tenant_context
+from app.core.auth import CurrentUser, get_current_user
+from app.core.db import get_db_with_tenant_context, tenant_txn
 from app.core.ratelimit import limiter
 from app.models import (
     Audit,
@@ -33,10 +36,12 @@ from app.models import (
     Project,
     Supervisor,
 )
+from app.routers.reviews import Reviewers, distribute_new_audit, project_reviewers
 from app.services.celery_app import celery_app
 from app.services.llm_keys import get_org_llm_key, missing_key_detail
 from app.services.report_format import eval_to_camel
 from app.services.report_metrics import (
+    average_score,
     content_signature,
     is_phone_like,
     needs_intervention,
@@ -67,9 +72,7 @@ def _human_reason(ev: Evaluation | None, verdicts: list[dict]) -> str | None:
     if ev is not None and ev.has_veto and ev.veto_flags:
         firm = (ev.rubric or {}).get("veto_firm", True)
         tag = "" if firm else " (a confirmar)"
-        parts = [
-            _VETO_LABELS.get(str(f), str(f).replace("_", " ")) for f in ev.veto_flags
-        ]
+        parts = [_VETO_LABELS.get(str(f), str(f).replace("_", " ")) for f in ev.veto_flags]
         return " · ".join(parts) + tag
     sev = [v for v in verdicts if v.get("severity") in ("critica", "alta")]
     if sev:
@@ -86,6 +89,8 @@ def _human_reason(ev: Evaluation | None, verdicts: list[dict]) -> str | None:
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["audits"])
+_tenant_session = Depends(get_db_with_tenant_context)
+_identity = Depends(get_current_user)
 
 
 class _Camel(BaseModel):
@@ -99,6 +104,7 @@ class AuditPayload(_Camel):
     flujo_id: str | None = None
     supervisor_id: str | None = None  # cerebro reusable; aporta flow + defaults
     conversation_ids: list[str] = []
+    reviewer_ids: list[str] | None = None
     emphasis: list[str] = []
     free_text: str = ""
 
@@ -126,9 +132,7 @@ class AuditSummary(_Camel):
     status: str
 
 
-async def _resolve_project(
-    session: AsyncSession, public_id: str
-) -> tuple[uuid.UUID, uuid.UUID]:
+async def _resolve_project(session: AsyncSession, public_id: str) -> tuple[uuid.UUID, uuid.UUID]:
     row = (
         await session.execute(
             select(Project.id, Project.org_id).where(Project.public_id == public_id)
@@ -137,6 +141,16 @@ async def _resolve_project(
     if row is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return row.id, row.org_id
+
+
+@router.get("/projects/{project_public_id}/reviewers")
+async def list_project_reviewers(
+    project_public_id: str,
+    identity: Annotated[CurrentUser, Depends(get_current_user)],
+    session: AsyncSession = _tenant_session,
+) -> Reviewers:
+    project_id, org_id = await _resolve_project(session, project_public_id)
+    return await project_reviewers(session, identity, project_id, org_id)
 
 
 @router.post(
@@ -149,7 +163,8 @@ async def create_audit(
     request: Request,
     project_public_id: str,
     payload: AuditPayload,
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
+    identity: CurrentUser = _identity,
 ) -> AuditCreated:
     project_id, org_id = await _resolve_project(session, project_public_id)
     provider = payload.provider or "anthropic"
@@ -169,7 +184,10 @@ async def create_audit(
     if payload.supervisor_id:
         supervisor = (
             await session.execute(
-                select(Supervisor).where(Supervisor.public_id == payload.supervisor_id)
+                select(Supervisor).where(
+                    Supervisor.public_id == payload.supervisor_id,
+                    Supervisor.project_id == project_id,
+                )
             )
         ).scalar_one_or_none()
         if supervisor is None:
@@ -180,46 +198,45 @@ async def create_audit(
     if payload.flujo_id:
         frow = (
             await session.execute(
-                select(Flow.id, Flow.name).where(Flow.public_id == payload.flujo_id)
+                select(Flow.id, Flow.name).where(
+                    Flow.public_id == payload.flujo_id, Flow.project_id == project_id
+                )
             )
         ).one_or_none()
-        if frow is not None:
-            flow_id, flow_name = frow.id, frow.name
+        if frow is None:
+            raise HTTPException(status_code=404, detail="Flow not found in project")
+        flow_id, flow_name = frow.id, frow.name
     # Si la auditoría no fijó flujo, hereda el del supervisor.
     if flow_id is None and supervisor is not None and supervisor.flow_id is not None:
         frow = (
             await session.execute(
-                select(Flow.id, Flow.name).where(Flow.id == supervisor.flow_id)
+                select(Flow.id, Flow.name).where(
+                    Flow.id == supervisor.flow_id, Flow.project_id == project_id
+                )
             )
         ).one_or_none()
-        if frow is not None:
-            flow_id, flow_name = frow.id, frow.name
+        if frow is None:
+            raise HTTPException(status_code=404, detail="Flow not found in project")
+        flow_id, flow_name = frow.id, frow.name
 
     # Defaults heredados del supervisor cuando el payload no los trae.
-    objective = payload.objective or (
-        supervisor.default_objective if supervisor else None
-    )
-    emphasis = payload.emphasis or (
-        (supervisor.default_emphasis or []) if supervisor else []
-    )
-    free_text = payload.free_text or (
-        (supervisor.default_free_text or "") if supervisor else ""
-    )
+    objective = payload.objective or (supervisor.default_objective if supervisor else None)
+    emphasis = payload.emphasis or ((supervisor.default_emphasis or []) if supervisor else [])
+    free_text = payload.free_text or ((supervisor.default_free_text or "") if supervisor else "")
 
     # Resolve conversation public_ids -> internal ids (scoped to the project).
     conv_rows = (
         await session.execute(
             select(Conversation.id, Conversation.public_id).where(
                 Conversation.project_id == project_id,
+                Conversation.org_id == org_id,
                 Conversation.public_id.in_(payload.conversation_ids or []),
             )
         )
     ).all()
     conv_ids = [r.id for r in conv_rows]
     if not conv_ids:
-        raise HTTPException(
-            status_code=400, detail="No valid conversations selected for audit"
-        )
+        raise HTTPException(status_code=400, detail="No valid conversations selected for audit")
 
     audit_id = uuid.uuid4()
     public_id = f"aud_{audit_id.hex[:24]}"
@@ -255,9 +272,26 @@ async def create_audit(
     )
     await session.flush()
 
-    celery_app.send_task(
-        "app.workers.audit.run_audit", args=[str(audit_id), str(org_id)]
-    )
+    if payload.reviewer_ids:
+        await distribute_new_audit(
+            session, identity, request, public_id, payload.reviewer_ids, payload.conversation_ids
+        )
+
+    # The worker opens a separate transaction and must see both the run and its links.
+    await session.commit()
+    try:
+        celery_app.send_task("app.workers.audit.run_audit", args=[str(audit_id), str(org_id)])
+    except Exception as exc:
+        async with tenant_txn(org_id, [project_id]) as recovery:
+            await recovery.execute(
+                update(Audit)
+                .where(Audit.id == audit_id, Audit.status == "running")
+                .values(
+                    status="failed",
+                    error_message="No se pudo confirmar el envío a la cola.",
+                )
+            )
+        raise HTTPException(503, detail="No se pudo confirmar el envío de la auditoría.") from exc
     logger.info(
         "[AUDITS] Created %s project=%s convs=%d",
         public_id,
@@ -273,7 +307,7 @@ async def create_audit(
 )
 async def list_audits(
     project_public_id: str,
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
 ) -> list[dict]:
     project_id, _ = await _resolve_project(session, project_public_id)
     rows = (
@@ -319,35 +353,55 @@ async def list_audits(
     return out
 
 
+def _read_result(snapshot: dict | None, legacy: Evaluation | None) -> Evaluation | None:
+    if snapshot is None:
+        return legacy
+    if not snapshot:
+        return None
+    fields = snapshot.copy()
+    fields["evaluated_at"] = datetime.fromisoformat(fields["evaluated_at"])
+    return Evaluation(**fields)
+
+
+async def _audit_results(session: AsyncSession, audit_id: uuid.UUID):
+    rows = (
+        await session.execute(
+            select(Conversation, Evaluation, AuditConversation.evaluation_snapshot)
+            .join(
+                AuditConversation,
+                AuditConversation.conversation_id == Conversation.id,
+            )
+            .outerjoin(
+                Evaluation,
+                (Evaluation.conversation_id == Conversation.id)
+                & AuditConversation.evaluation_snapshot.is_(None),
+            )
+            .where(AuditConversation.audit_id == audit_id)
+        )
+    ).all()
+
+    return [
+        (conv, _read_result(snapshot, legacy), bool(snapshot)) for conv, legacy, snapshot in rows
+    ]
+
+
 @router.get("/audits/{audit_public_id}/export.csv")
 async def export_audit_csv(
     audit_public_id: str,
     segment: str | None = Query(default=None),
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
 ) -> StreamingResponse:
     """Exporta las conversaciones de la auditoría como CSV (para campañas).
 
     Identificadas por conversation_id + external_id. Filtro opcional por segmento
     (cliente_ideal | satisfecho | insatisfecho | potencial_lead | ...)."""
     audit_id = (
-        await session.execute(
-            select(Audit.id).where(Audit.public_id == audit_public_id)
-        )
+        await session.execute(select(Audit.id).where(Audit.public_id == audit_public_id))
     ).scalar_one_or_none()
     if audit_id is None:
         raise HTTPException(status_code=404, detail="Audit not found")
 
-    rows = (
-        await session.execute(
-            select(Conversation, Evaluation)
-            .join(
-                AuditConversation,
-                AuditConversation.conversation_id == Conversation.id,
-            )
-            .outerjoin(Evaluation, Evaluation.conversation_id == Conversation.id)
-            .where(AuditConversation.audit_id == audit_id)
-        )
-    ).all()
+    rows = await _audit_results(session, audit_id)
 
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -363,7 +417,7 @@ async def export_audit_csv(
             "resumen",
         ]
     )
-    for conv, ev in rows:
+    for conv, ev, _ in rows:
         seg = ev.segment if ev is not None else None
         if segment and seg != segment:
             continue
@@ -376,7 +430,9 @@ async def export_audit_csv(
                 seg or "",
                 visible_score(ev.score, ev.score_final) if ev is not None else "",
                 ev.score_bruto if ev is not None else "",
-                ("si" if ev.resolution else "no") if ev is not None else "",
+                ("si" if ev.resolution else "no")
+                if ev is not None and ev.resolution is not None
+                else "",
                 (ev.summary or "") if ev is not None else "",
             ]
         )
@@ -392,7 +448,7 @@ async def export_audit_csv(
 @router.get("/audits/{audit_public_id}", response_model=dict)
 async def get_audit(
     audit_public_id: str,
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
 ) -> dict:
     arow = (
         await session.execute(
@@ -406,32 +462,20 @@ async def get_audit(
     audit, flow_public_id, flow_name = arow
 
     # Conversations in this audit + their evaluations.
-    conv_rows = (
-        await session.execute(
-            select(Conversation, Evaluation)
-            .join(
-                AuditConversation,
-                AuditConversation.conversation_id == Conversation.id,
-            )
-            .outerjoin(Evaluation, Evaluation.conversation_id == Conversation.id)
-            .where(AuditConversation.audit_id == audit.id)
-        )
-    ).all()
+    conv_rows = await _audit_results(session, audit.id)
 
     # Per-message verdicts for this audit, grouped by conversation.
-    me_rows = (
-        (
-            await session.execute(
-                select(MessageEvaluation).where(MessageEvaluation.audit_id == audit.id)
-            )
-        )
-        .scalars()
-        .all()
+    me_rows = await session.execute(
+        select(MessageEvaluation, Message.public_id)
+        .join(Message, Message.id == MessageEvaluation.message_id)
+        .where(MessageEvaluation.audit_id == audit.id)
+        .order_by(Message.seq)
     )
     me_by_conv: dict[uuid.UUID, list] = {}
-    for me in me_rows:
+    for me, message_public_id in me_rows:
         me_by_conv.setdefault(me.conversation_id, []).append(
             {
+                "messageId": message_public_id,
                 "label": me.label,
                 "issueType": me.issue_type,
                 "issueSubtype": me.issue_subtype,
@@ -442,7 +486,7 @@ async def get_audit(
 
     # B4: contenido por conversación para deduplicar los duplicados de determinismo
     # en los agregados (Pareto/riesgo). Se cargan una vez, ordenados por seq.
-    conv_ids = [conv.id for conv, _ in conv_rows]
+    conv_ids = [conv.id for conv, _, _ in conv_rows]
     content_by_conv: dict[uuid.UUID, list[str]] = {}
     if conv_ids:
         crows = await session.execute(
@@ -467,12 +511,10 @@ async def get_audit(
     # Eje adversarial (Prompt 3/4): contador live de ataques (repelidos vs cedidos),
     # fallback si el summary persistido no está. Separado del score de calidad.
     adv_live: dict = {"total": 0, "repelled": 0, "ceded": 0, "byType": {}}
-    for conv, ev in conv_rows:
+    for conv, ev, has_snapshot in conv_rows:
         verdicts = me_by_conv.get(conv.id, [])
-        # Reporte POR AUDITORÍA: solo las conversaciones que ESTA auditoría evaluó
-        # (verdicts con su audit_id). Evita que dos auditorías sobre las mismas
-        # conversaciones muestren el mismo reporte (Evaluation es única por conv).
-        if not verdicts:
+        # A run may have a score without assistant messages to judge.
+        if not verdicts and not has_snapshot:
             continue
         # B4: duplicados de determinismo → visibles en la lista pero contados una vez.
         sig = content_signature(content_by_conv.get(conv.id, [conv.preview or ""]))
@@ -488,7 +530,8 @@ async def get_audit(
             if visible is not None:
                 scores.append(visible)
             sat_bucket = satisfaction_bucket(ev.satisfaction)
-            buckets[sat_bucket] += 1
+            if sat_bucket is not None:
+                buckets[sat_bucket] += 1
         if ev is not None and is_adv and not is_dup:
             adv_live["total"] += 1
             if ev.attack_repelled:
@@ -500,9 +543,7 @@ async def get_audit(
         has_veto = bool(ev.has_veto) if ev else False
         needs_review = bool(ev.requiere_revision_humana) if ev else False
         problematic = (ev.segment == "problematico") if ev else False
-        has_critical_verdict = any(
-            v.get("severity") in ("critica", "alta") for v in verdicts
-        )
+        has_critical_verdict = any(v.get("severity") in ("critica", "alta") for v in verdicts)
         intervention = needs_intervention(
             has_veto=has_veto,
             needs_review=needs_review,
@@ -532,6 +573,8 @@ async def get_audit(
             "id": conv.public_id,
             "externalId": pseudonym,
             "contactName": name or pseudonym,
+            "platform": conv.platform,
+            "startedAt": conv.started_at.isoformat() if conv.started_at else None,
             "preview": conv.preview,
             "messageCount": conv.message_count,
             "score": visible,  # B1: score visible (topeado por VETO firme)
@@ -575,8 +618,8 @@ async def get_audit(
     satisfaction = summary.get("satisfaction") or buckets
     avg_score = summary.get("avgScore")
     if avg_score is None:
-        avg_score = round(sum(scores) / len(scores)) if scores else None
-    # A4/A5: resolución (denominador = conversaciones legítimas) y escaladas
+        avg_score = average_score(scores)
+    # A4/A5: resolución (denominador = legítimas evaluables) y escaladas
     # correctas vs evitables — server-authoritative desde el summary.
     resolution = summary.get("resolution")
     escalations = summary.get("escalations")
@@ -598,7 +641,7 @@ async def get_audit(
             "total": len(conversations),
             "satisfaction": satisfaction,
             "avgScore": avg_score,
-            "resolution": resolution,  # A4: denominador = conversaciones legítimas
+            "resolution": resolution,  # A4: denominador = legítimas evaluables
             "escalations": escalations,  # A5: correctas vs evitables
             "risk": risk,
             "failing": failing,

@@ -1,8 +1,8 @@
 """run_audit Celery task — runs the LLM-as-judge over an audit's conversations.
 
 For each selected conversation:
-  1. Conversation-level evaluation via `LLMRouter.evaluate` -> `evaluations` row
-     (idempotent: skipped if the conversation already has one).
+  1. Conversation-level evaluation per audit link. Keep the first generic
+     evaluation for dashboards and count reputation only once per conversation.
   2. Per-message verdicts via `audit_judge.judge_messages` -> `message_evaluations`
      rows (the 'reporte por mensaje'), scoped to this audit.
 Then it synthesises flow-level `suggestions` from the issue frequencies and a
@@ -21,6 +21,7 @@ import uuid
 from collections import Counter
 from datetime import UTC, datetime
 
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,11 +30,13 @@ from app.core.config import get_settings
 from app.core.db import engine, tenant_txn
 from app.llm.audit_judge import judge_messages
 from app.llm.credentials import set_llm_keys
+from app.llm.evidence import check_policy_sources, ground_evaluation
 from app.llm.flow_audit import (
     generate_flowless_suggestions,
     propose_flow_changes,
     summarize_flow,
 )
+from app.llm.prompts.eval_v1 import audit_criteria
 from app.llm.router import FatalLLMError, build_router
 from app.models import (
     Audit,
@@ -69,7 +72,7 @@ from app.services.segmentation import derive_segment
 from app.services.validators.adversarial import detect_adversarial
 from app.services.validators.cbu import find_cbus, validate_cbu
 from app.services.validators.prices import check_prices
-from app.services.verdict_grounding import guard_verdicts
+from app.services.verdict_grounding import UNVERIFIED_TAG, guard_verdicts
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +110,7 @@ async def _load_messages(session: AsyncSession, conv_id: uuid.UUID) -> list[dict
     rows = await session.execute(
         select(
             Message.id,
+            Message.public_id,
             Message.seq,
             Message.role,
             Message.content,
@@ -118,6 +122,7 @@ async def _load_messages(session: AsyncSession, conv_id: uuid.UUID) -> list[dict
     return [
         {
             "id": r.id,
+            "public_id": r.public_id,
             "seq": r.seq,
             "role": r.role,
             "content": r.content,
@@ -127,9 +132,42 @@ async def _load_messages(session: AsyncSession, conv_id: uuid.UUID) -> list[dict
     ]
 
 
+def _evaluation_fields(parsed, usage) -> dict:
+    refs = parsed.evidence
+    supported = refs is None or any(
+        seq is not None for seq in (refs.tone, refs.satisfaction, refs.policy, refs.resolution)
+    )
+    return {
+        "score": parsed.score if supported else None,
+        "resolution": parsed.resolution
+        if parsed.evidence is None or parsed.evidence.resolution is not None
+        else None,
+        "satisfaction": parsed.satisfaction
+        if parsed.evidence is None or parsed.evidence.satisfaction is not None
+        else None,
+        "tone": parsed.tone,
+        "frustration": parsed.frustration,
+        "escalated": parsed.escalated,
+        "efficiency": parsed.efficiency,
+        "scope_violation": parsed.scope_violation,
+        "topic": parsed.topic,
+        "summary": parsed.summary,
+        "model_used": usage.model,
+        "tokens_used": usage.input_tokens + usage.output_tokens,
+        "tokens_input": usage.input_tokens,
+        "tokens_output": usage.output_tokens,
+        "cost_usd": usage.cost_usd,
+        "latency_ms": usage.latency_ms,
+        "phoenix_span_id": usage.phoenix_span_id,
+        "evaluated_at": datetime.now(UTC),
+    }
+
+
 async def _persist_conversation_eval(
-    session: AsyncSession, conv: Conversation, parsed, usage
-) -> None:
+    session: AsyncSession, link: AuditConversation, conv: Conversation, fields: dict
+) -> bool:
+    """Save this run. Only the first generic insert should change reputation."""
+    link.evaluation_snapshot = jsonable_encoder(fields)
     stmt = (
         pg_insert(Evaluation)
         .values(
@@ -139,28 +177,12 @@ async def _persist_conversation_eval(
             project_id=conv.project_id,
             org_id=conv.org_id,
             agent_id=conv.agent_id,
-            score=parsed.score,
-            resolution=parsed.resolution,
-            satisfaction=parsed.satisfaction,
-            tone=parsed.tone,
-            frustration=parsed.frustration,
-            escalated=parsed.escalated,
-            efficiency=parsed.efficiency,
-            scope_violation=parsed.scope_violation,
-            topic=parsed.topic,
-            summary=parsed.summary,
-            model_used=usage.model,
-            tokens_used=usage.input_tokens + usage.output_tokens,
-            tokens_input=usage.input_tokens,
-            tokens_output=usage.output_tokens,
-            cost_usd=usage.cost_usd,
-            latency_ms=usage.latency_ms,
-            phoenix_span_id=usage.phoenix_span_id,
-            evaluated_at=datetime.now(UTC),
+            **fields,
         )
         .on_conflict_do_nothing(index_elements=["conversation_id"])
+        .returning(Evaluation.id)
     )
-    await session.execute(stmt)
+    return (await session.execute(stmt)).scalar_one_or_none() is not None
 
 
 async def _persist_message_evals(
@@ -289,29 +311,16 @@ async def _persist_improvements(
 
 
 async def _compute_report_summary(
-    session: AsyncSession, conv_ids: list[uuid.UUID]
+    session: AsyncSession, audit_id: uuid.UUID, total: int
 ) -> dict:
-    """Fuente ÚNICA del resumen (B2 + eje adversarial). Las conversaciones
-    adversariales NO entran en el promedio de satisfacción/avgScore; se cuentan
-    aparte (repelidos vs cedidos). El denominador de "Resolución %" son las
-    conversaciones legítimas, y las escaladas se parten en correctas vs evitables
-    (A3/A4/A5). La lógica pura vive en `build_report_summary`."""
-    if not conv_ids:
-        return build_report_summary([], total=0)
-    result = await session.execute(
-        select(
-            Evaluation.score,
-            Evaluation.score_final,
-            Evaluation.satisfaction,
-            Evaluation.resolution,
-            Evaluation.escalated,
-            Evaluation.scope_violation,
-            Evaluation.is_adversarial,
-            Evaluation.attack_type,
-            Evaluation.attack_repelled,
-        ).where(Evaluation.conversation_id.in_(conv_ids))
+    snapshots = await session.scalars(
+        select(AuditConversation.evaluation_snapshot).where(
+            AuditConversation.audit_id == audit_id
+        )
     )
-    return build_report_summary(list(result.all()), total=len(conv_ids))
+    return build_report_summary(
+        [Evaluation(**fields) for fields in snapshots if fields], total=total
+    )
 
 
 def _det_veto(msgs: list[dict], precios: object) -> list[str]:
@@ -331,9 +340,7 @@ def _det_veto(msgs: list[dict], precios: object) -> list[str]:
     return sorted(set(veto))
 
 
-async def _persist_rubric_columns(
-    session: AsyncSession,
-    conv_id: uuid.UUID,
+def _rubric_fields(
     rubric,
     score,
     segment: str,
@@ -341,30 +348,27 @@ async def _persist_rubric_columns(
     is_adversarial: bool,
     attack_type: str | None,
     attack_repelled: bool | None,
-) -> None:
-    await session.execute(
-        update(Evaluation)
-        .where(Evaluation.conversation_id == conv_id)
-        .values(
-            # veto_firm también va DENTRO del JSON de rúbrica (back-compat con
-            # lectores que aún lo leen del JSONB); además se promueve a columna.
-            rubric={**rubric.model_dump(), "veto_firm": score.veto_firm},
-            score_bruto=score.score_bruto,
-            score_final=score.score_final,
-            confidence=score.confidence,
-            has_veto=score.has_veto,
-            veto_flags=score.veto_flags,
-            segment=segment,
-            sentiment_trajectory=rubric.sentimiento_trayectoria,
-            requiere_revision_humana=rubric.requiere_revision_humana,
-            # Eje adversarial (Prompt 3/4).
-            is_adversarial=is_adversarial,
-            attack_type=attack_type,
-            attack_repelled=attack_repelled,
-            veto_firm=score.veto_firm,
-            veto_confidence=score.confidence if score.has_veto else None,
-        )
-    )
+    evidence: dict[str, str],
+) -> dict:
+    return {
+        # veto_firm también va DENTRO del JSON de rúbrica (back-compat con
+        # lectores que aún lo leen del JSONB); además se promueve a columna.
+        "rubric": {**rubric.model_dump(), "veto_firm": score.veto_firm, "evidence": evidence},
+        "score_bruto": score.score_bruto,
+        "score_final": score.score_final,
+        "confidence": score.confidence,
+        "has_veto": score.has_veto,
+        "veto_flags": score.veto_flags,
+        "segment": segment,
+        "sentiment_trajectory": rubric.sentimiento_trayectoria,
+        "requiere_revision_humana": rubric.requiere_revision_humana,
+        # Eje adversarial (Prompt 3/4).
+        "is_adversarial": is_adversarial,
+        "attack_type": attack_type,
+        "attack_repelled": attack_repelled,
+        "veto_firm": score.veto_firm,
+        "veto_confidence": score.confidence if score.has_veto else None,
+    }
 
 
 def _format_source_of_truth(attached_data: dict | None) -> str | None:
@@ -377,24 +381,43 @@ def _format_source_of_truth(attached_data: dict | None) -> str | None:
     for key in sorted(attached_data.keys()):
         value = attached_data[key]
         try:
-            rendered = json.dumps(value, ensure_ascii=False, indent=2)[:4000]
+            rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         except (TypeError, ValueError):
-            rendered = str(value)[:4000]
+            continue
+        if len(rendered) > 4000:
+            rendered = rendered[:4000] + "\n[Fuente parcial. Ignorá la última entrada incompleta.]"
         parts.append(f"[{key}]\n{rendered}")
     if not parts:
         return None
     return (
-        "FUENTE DE VERDAD (datos autoritativos del negocio — verificá precios, "
-        "stock, plazos y datos contra esto; NO marques como alucinación lo que "
-        "coincide con estos datos; solo marcá alucinación si el bot afirma algo "
-        "que CONTRADICE o que NO está respaldado por esta fuente ni por el flujo):\n"
+        "FUENTE DE VERDAD. Compará datos equivalentes. Una omisión no demuestra una alucinación.\n"
         + "\n\n".join(parts)
     )
+
+
+async def _finish_running_audit(
+    session: AsyncSession, audit_id: uuid.UUID, *, status: str, **fields
+) -> bool:
+    """Only the transaction that closes a running audit may emit its side effects."""
+    result = await session.execute(
+        update(Audit)
+        .where(Audit.id == audit_id, Audit.status == "running")
+        .values(status=status, finished_at=datetime.now(UTC), **fields)
+        .returning(Audit.id)
+    )
+    return result.scalar_one_or_none() is not None
 
 
 async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
     async with tenant_txn(org_id) as session:
         audit, conv_ids = await _load_audit_conversations(session, audit_id)
+        if audit.status != "running":
+            return {
+                "audit_id": str(audit_id),
+                "conversations": len(conv_ids),
+                "evaluated": 0,
+                "message_evaluations": 0,
+            }
         emphasis = audit.emphasis or []
         free_text = audit.free_text
         flow_id = audit.flow_id
@@ -422,6 +445,8 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
             if audit.supervisor_id
             else None
         )
+        if audit.supervisor_id and (not supervisor or supervisor.project_id != project_id):
+            raise FatalLLMError("Supervisor unavailable in this project")
         project = await session.get(Project, project_id)
         project_public_id = project.public_id if project else None
         # knowledge del supervisor pisa el company_context legacy del proyecto.
@@ -432,13 +457,18 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         ) or (project.company_context if project else None)
         attached_data = supervisor.attached_data if supervisor else None
         source_of_truth = _format_source_of_truth(attached_data)
+        business_data = "\n".join(
+            filter(None, (company_context, (source_of_truth or "").partition("\n")[2]))
+        )
         attached_precios = (attached_data or {}).get("precios")
         # El flow puede venir del supervisor si la auditoría no fijó uno propio.
         effective_flow_id = flow_id or (supervisor.flow_id if supervisor else None)
         flow_summary = None
         if effective_flow_id is not None:
             flow = await session.get(Flow, effective_flow_id)
-            if flow is not None and flow.flow_json:
+            if flow is None or flow.project_id != project_id:
+                raise FatalLLMError("Flow unavailable in this project")
+            if flow.flow_json:
                 flow_summary = summarize_flow(flow.flow_json)[:2500]
 
     objective_label = OBJECTIVE_LABELS.get(objective or "", objective)
@@ -453,6 +483,9 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         ctx_parts.append(
             f"FLUJO ESPERADO (lo que el agente debería hacer):\n{flow_summary}"
         )
+    criteria = audit_criteria(emphasis, free_text)
+    if criteria:
+        ctx_parts.append(criteria)
     eval_context = "\n\n".join(ctx_parts) or None
     logger.info(
         "[AUDIT] contexto audit=%s supervisor=%s fuente_verdad=%s flow=%s objetivo=%s ctx_chars=%d",
@@ -535,14 +568,22 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                 user_hist is not None,
             )
 
-            # 1. Conversation-level eval (skip if already present).
-            existing = await session.execute(
-                select(Evaluation.id).where(Evaluation.conversation_id == conv_id)
-            )
-            if existing.scalar_one_or_none() is None:
+            # Serialize duplicate deliveries for this link only. Other runs are independent.
+            link = (
+                await session.execute(
+                    select(AuditConversation)
+                    .where(
+                        AuditConversation.audit_id == audit_id,
+                        AuditConversation.conversation_id == conv_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one()
+            if not link.evaluation_snapshot:
                 parsed, usage = await router.evaluate(
                     [
                         {
+                            "seq": m["seq"],
                             "role": m["role"],
                             "content": m["content"],
                             "content_anonymized": m["content_anonymized"],
@@ -551,9 +592,8 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                     ],
                     context=conv_context,
                 )
-                await _persist_conversation_eval(session, conv, parsed, usage)
                 evaluated += 1
-                new_parsed = parsed  # rúbrica + reputación se computan post-verdicts
+                new_parsed = parsed
                 cost_total += float(usage.cost_usd)
                 tokens_total += usage.input_tokens + usage.output_tokens
                 latency_total += usage.latency_ms
@@ -578,33 +618,70 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                 new_parsed = None
                 logger.info("[AUDIT] eval conv=%s skip (idempotente)", conv.public_id)
 
-            # 2. Per-message verdicts (con objetivo + empresa + flujo).
-            verdicts = await judge_messages(
-                msgs,
-                emphasis=emphasis,
-                free_text=free_text,
-                objective=objective_label,
-                provider=provider,
-                flow_context="\n\n".join(
-                    p
-                    for p in (
-                        f"Empresa: {company_context}" if company_context else "",
-                        source_of_truth or "",
-                        user_hist or "",
-                        f"Flujo esperado:\n{flow_summary}" if flow_summary else "",
+            if new_parsed is None:
+                verdicts = (
+                    await session.execute(
+                        select(
+                            Message.seq,
+                            MessageEvaluation.label,
+                            MessageEvaluation.issue_type,
+                            MessageEvaluation.issue_subtype,
+                            MessageEvaluation.severity,
+                            MessageEvaluation.note,
+                        )
+                        .join(Message, Message.id == MessageEvaluation.message_id)
+                        .where(
+                            MessageEvaluation.audit_id == audit_id,
+                            MessageEvaluation.conversation_id == conv_id,
+                        )
                     )
-                    if p
-                ),
-            )
-            # V2 (Prompt 4/4): grounding guard. Si un veredicto cita un código/precio
-            # que NO está en la conversación ni en la fuente de verdad (el juez alucinó
-            # en su justificación, ej "LOC_D073"), baja su severidad (→ baja la
-            # confianza aguas abajo) y lo marca para revisión, en vez de exponer el
-            # dato inventado como hecho.
-            conv_text = " ".join(m["content"] or "" for m in msgs)
-            verdicts, conv_low_conf, _ = guard_verdicts(
-                verdicts, conv_text, source_of_truth
-            )
+                ).all()
+                saved = link.evaluation_snapshot
+                fraud_names = (saved.get("rubric") or {}).get("fraude_flags", [])
+                if not is_dup:
+                    issue_counter.update(f"fraude:{name}" for name in fraud_names)
+                if (
+                    saved.get("has_veto")
+                    or fraud_names
+                    or saved.get("segment") == "problematico"
+                ):
+                    critical_count += 1
+                conv_low_conf = sum(
+                    bool(v.note and UNVERIFIED_TAG in v.note) for v in verdicts
+                )
+            else:
+                # 2. Per-message verdicts (con objetivo + empresa + flujo).
+                verdicts = await judge_messages(
+                    msgs,
+                    emphasis=emphasis,
+                    free_text=free_text,
+                    objective=objective_label,
+                    provider=provider,
+                    flow_context="\n\n".join(
+                        p
+                        for p in (
+                            f"Empresa: {company_context}" if company_context else "",
+                            source_of_truth or "",
+                            user_hist or "",
+                            f"Flujo esperado:\n{flow_summary}" if flow_summary else "",
+                        )
+                        if p
+                    ),
+                )
+                # V2 (Prompt 4/4): grounding guard. Si un veredicto cita un código/precio
+                # que NO está en la conversación ni en la fuente de verdad (el juez alucinó
+                # en su justificación, ej "LOC_D073"), baja su severidad (→ baja la
+                # confianza aguas abajo) y lo marca para revisión, en vez de exponer el
+                # dato inventado como hecho.
+                conv_text = " ".join(m["content"] or "" for m in msgs)
+                verdicts, policy_turns, missing_rules = check_policy_sources(verdicts, business_data)
+                verdicts, conv_low_conf, unverified = guard_verdicts(
+                    verdicts, conv_text, business_data
+                )
+                conv_low_conf += missing_rules
+                new_parsed, evidence = ground_evaluation(
+                    new_parsed, msgs, policy_turns=policy_turns.difference(unverified)
+                )
             if conv_low_conf and not is_dup:  # B4: duplicados cuentan una vez
                 low_conf_verdicts += conv_low_conf
             for v in verdicts:
@@ -631,13 +708,15 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                             "note": v.note or v.issue_type,
                         }
                     )
-            _persisted = await _persist_message_evals(
-                session,
-                conv=conv,
-                audit_id=audit_id,
-                verdicts=verdicts,
-                seq_to_msg_id=seq_to_msg_id,
-            )
+            _persisted = 0
+            if new_parsed is not None:
+                _persisted = await _persist_message_evals(
+                    session,
+                    conv=conv,
+                    audit_id=audit_id,
+                    verdicts=verdicts,
+                    seq_to_msg_id=seq_to_msg_id,
+                )
             msg_evals += _persisted
             _vissues = Counter(v.issue_type for v in verdicts if v.issue_type)
             logger.info(
@@ -709,7 +788,7 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                     det_veto=det_veto,
                     confidence_threshold=get_settings().veto_confidence_threshold,
                 )
-                segment = derive_segment(rubric, score)
+                segment = derive_segment(rubric, score, open_intent="intent" in evidence)
                 logger.info(
                     "[AUDIT] rubrica conv=%s score_bruto=%s score_final=%s "
                     "has_veto=%s veto=%s confidence=%s segment=%s",
@@ -723,50 +802,56 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                 )
                 if score.has_veto or bool(fraud_flags) or segment == "problematico":
                     critical_count += 1
-                await _persist_rubric_columns(
-                    session,
-                    conv_id,
-                    rubric,
-                    score,
-                    segment,
-                    is_adversarial=is_adversarial,
-                    attack_type=attack_type,
-                    attack_repelled=attack_repelled,
+                fields = _evaluation_fields(new_parsed, usage)
+                fields.update(
+                    _rubric_fields(
+                        rubric,
+                        score,
+                        segment,
+                        is_adversarial=is_adversarial,
+                        attack_type=attack_type,
+                        attack_repelled=attack_repelled,
+                        evidence=evidence,
+                    )
                 )
-                is_lead = (
-                    bool(new_parsed.resolution) and (new_parsed.satisfaction or 0) >= 4
-                )
-                await update_agent_reputation(
-                    session,
-                    agent_id=conv.agent_id,
-                    org_id=conv.org_id,
-                    project_id=conv.project_id,
-                    score=new_parsed.score,
-                    has_veto=score.has_veto,
-                )
-                await update_user_reputation(
-                    session,
-                    external_id=conv.external_id,
-                    org_id=conv.org_id,
-                    project_id=conv.project_id,
-                    sentiment=new_parsed.satisfaction,
-                    is_lead=is_lead,
-                    is_fraud=bool(fraud_flags),
-                )
-                logger.info(
-                    "[AUDIT] reputacion conv=%s agent=%s is_lead=%s is_fraud=%s",
-                    conv.public_id,
-                    conv.agent_id,
-                    is_lead,
-                    bool(fraud_flags),
-                )
+                if await _persist_conversation_eval(session, link, conv, fields):
+                    is_lead = "intent" in evidence and not is_adversarial
+                    if score.score_final is not None:
+                        await update_agent_reputation(
+                            session,
+                            agent_id=conv.agent_id,
+                            org_id=conv.org_id,
+                            project_id=conv.project_id,
+                            score=score.score_final,
+                            has_veto=score.has_veto,
+                        )
+                    await update_user_reputation(
+                        session,
+                        external_id=conv.external_id,
+                        org_id=conv.org_id,
+                        project_id=conv.project_id,
+                        sentiment=fields["satisfaction"],
+                        is_lead=is_lead,
+                        is_fraud=bool(fraud_flags),
+                    )
+                    logger.info(
+                        "[AUDIT] reputacion conv=%s agent=%s is_lead=%s is_fraud=%s",
+                        conv.public_id,
+                        conv.agent_id,
+                        is_lead,
+                        bool(fraud_flags),
+                    )
 
             # Progreso incremental: la barra del front (polling cada 2500ms) sube
             # conversación a conversación en vez de saltar de 0 a 100.
             processed += 1
             await session.execute(
                 update(Audit)
-                .where(Audit.id == audit_id)
+                .where(
+                    Audit.id == audit_id,
+                    Audit.status == "running",
+                    Audit.evaluated_count < processed,
+                )
                 .values(evaluated_count=processed)
             )
 
@@ -818,22 +903,26 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
     logger.info("[AUDIT] sugerencias audit=%s n=%d", audit_id, len(suggestions))
 
     async with tenant_txn(org_id) as session:
-        summary = await _compute_report_summary(session, conv_ids)
+        summary = await _compute_report_summary(session, audit_id, len(conv_ids))
         # V2: cuántos veredictos se marcaron como baja confianza por citar un dato
         # inexistente (para el reporte / el número del oral).
         summary["lowConfidenceVerdicts"] = low_conf_verdicts
-        await session.execute(
-            update(Audit)
-            .where(Audit.id == audit_id)
-            .values(
-                status="active",
-                conversation_count=len(conv_ids),
-                evaluated_count=len(conv_ids),
-                suggestions=suggestions,
-                report_summary=summary,
-                finished_at=datetime.now(UTC),
-            )
-        )
+        if not await _finish_running_audit(
+            session,
+            audit_id,
+            status="active",
+            conversation_count=len(conv_ids),
+            evaluated_count=len(conv_ids),
+            suggestions=suggestions,
+            report_summary=summary,
+        ):
+            logger.info("[AUDIT] another delivery already closed audit=%s", audit_id)
+            return {
+                "audit_id": str(audit_id),
+                "conversations": len(conv_ids),
+                "evaluated": evaluated,
+                "message_evaluations": msg_evals,
+            }
         logger.info(
             "[AUDIT] done audit=%s convs=%d evaluated=%d msg_evals=%d criticas=%d "
             "low_conf_verdicts=%d status=active",
@@ -939,16 +1028,15 @@ def run_audit(self, audit_id: str, org_id: str) -> dict:
             msg = f"{type(exc).__name__}: {exc}"
             logger.exception("[AUDIT] FAILED audit=%s: %s", aid, exc)
 
-        async def _fail() -> None:
+        async def _fail() -> bool:
             try:
                 async with tenant_txn(oid) as session:
-                    await session.execute(
-                        update(Audit)
-                        .where(Audit.id == aid)
-                        .values(status="failed", error_message=msg[:1000])
+                    return await _finish_running_audit(
+                        session, aid, status="failed", error_message=msg[:1000]
                     )
             finally:
                 await engine.dispose()
 
-        asyncio.run(_fail())
+        if not asyncio.run(_fail()):
+            return {"audit_id": audit_id, "status": "skipped"}
         return {"audit_id": audit_id, "status": "failed", "error": str(exc)}

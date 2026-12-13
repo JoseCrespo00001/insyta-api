@@ -61,9 +61,9 @@ def test_b1_firm_veto_makes_visible_score_capped():
 
 # --- B2: satisfacción, una sola fuente -------------------------------------
 def test_b2_satisfaction_distribution_single_rule():
-    # 5,4 → satisfecho · 3 → neutral · 1,2/None → insatisfecho.
-    dist = satisfaction_distribution([5, 4, 3, 1, None])
-    assert dist == {"satisfecho": 2, "neutral": 1, "insatisfecho": 2}
+    # 5,4 → satisfecho · 3 → neutral · 1,2 → insatisfecho. Sin evidencia se excluye.
+    dist = satisfaction_distribution([5, 4, 3, 1, None, 0])
+    assert dist == {"satisfecho": 2, "neutral": 1, "insatisfecho": 1}
 
 
 def test_b2_per_conv_bucket_matches_aggregate():

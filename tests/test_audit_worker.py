@@ -43,6 +43,7 @@ class _FakeRouter:
     async def evaluate(self, messages, *, context=None, **kwargs):
         parsed = EvaluationResponse(
             score=42,
+            evidence={"resolution": 1},
             resolution=False,
             satisfaction=2,
             tone="negative",
@@ -67,7 +68,6 @@ class _FakeRouter:
 async def test_run_audit_produces_eval_and_message_evals(monkeypatch):
     if not await _db_available():
         pytest.skip("DB unavailable")
-    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
 
     # Stub both judges so no API key is needed. `_run` usa build_router(provider),
     # no LLMRouter directamente — hay que patchear build_router.
@@ -111,6 +111,7 @@ async def test_run_audit_produces_eval_and_message_evals(monkeypatch):
 
     eng = create_async_engine(TEST_DATABASE_URL, pool_pre_ping=True)
     factory = async_sessionmaker(eng, expire_on_commit=False)
+    monkeypatch.setattr("app.core.db.async_session_factory", factory)
     org_id = uuid.uuid4()
     proj_id = uuid.uuid4()
     agent_id = uuid.uuid4()
@@ -320,7 +321,6 @@ async def test_judge_failure_midway_persists_prior_convs_and_does_not_activate(
     """
     if not await _db_available():
         pytest.skip("DB unavailable")
-    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
 
     # build_router (lo que usa _run) → router mockeado, sin API key.
     monkeypatch.setattr(
@@ -336,6 +336,7 @@ async def test_judge_failure_midway_persists_prior_convs_and_does_not_activate(
 
     eng = create_async_engine(TEST_DATABASE_URL, pool_pre_ping=True)
     factory = async_sessionmaker(eng, expire_on_commit=False)
+    monkeypatch.setattr("app.core.db.async_session_factory", factory)
     org_id = uuid.uuid4()
     proj_id = uuid.uuid4()
     agent_id = uuid.uuid4()

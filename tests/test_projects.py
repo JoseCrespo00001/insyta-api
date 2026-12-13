@@ -254,7 +254,9 @@ async def test_duplicate_slug_in_same_org_returns_409():
 
 
 @pytest.mark.asyncio
-async def test_invalid_slug_returns_422():
+async def test_invalid_slug_returns_422(monkeypatch):
+    # Payload validation is independent of project membership. No transaction needed.
+    monkeypatch.setitem(app.dependency_overrides, get_db_with_tenant_context, lambda: None)
     async with _client() as c:
         token = _make_token(uuid.uuid4())
         r = await c.post(
