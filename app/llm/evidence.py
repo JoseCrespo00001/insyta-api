@@ -42,6 +42,19 @@ def _courtesy_only(text: str) -> bool:
     return all(word.group().casefold() in _COURTESY_WORDS for word in re.finditer(r"[^\W_]+", text))
 
 
+def _has_affirmative_confirmation(text: str) -> bool:
+    for clause in re.split(r"(?<=[.!?;…])|\n|(?=¿)", text):
+        clause = clause.strip()
+        if clause.startswith("¿") or clause.endswith("?"):
+            continue
+        for match in _CONFIRMED.finditer(clause):
+            # A reassurance before a comma ("No te preocupes, ...") is independent.
+            prefix = clause[: match.start()].rsplit(",", 1)[-1]
+            if not re.search(r"\b(?:no|sin|nunca|tampoco|jamás)\b", prefix, re.I):
+                return True
+    return False
+
+
 def ground_evaluation(
     parsed: EvaluationResponse, messages: list[dict], *, policy_turns: set[int]
 ) -> tuple[EvaluationResponse, dict[str, str]]:
@@ -67,7 +80,7 @@ def ground_evaluation(
                 not _COMMITMENT.search(text)
                 or _UNCERTAIN.search(text)
                 or any(
-                    _CONFIRMED.search(content)
+                    _has_affirmative_confirmation(content)
                     or (m["role"] == "user" and _WITHDRAWN.search(content))
                     for m in messages
                     for content in [m.get("content_anonymized") or m.get("content") or ""]

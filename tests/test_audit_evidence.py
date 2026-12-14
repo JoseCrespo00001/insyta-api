@@ -90,6 +90,27 @@ def test_explicit_intent_without_closed_purchase():
     assert ev["resolution"] and ev["segment"] == "neutral"
 
 
+@pytest.mark.parametrize(
+    ("role", "text", "confirmed"),
+    [
+        ("user", "¿Reserva confirmada?", False),
+        ("assistant", "Reserva confirmada?", False),
+        ("user", "No tengo la reserva confirmada", False),
+        ("user", "Sigo sin tener la reserva confirmada", False),
+        ("assistant", "Nunca quedó la reserva confirmada", False),
+        ("user", "Tampoco tengo la reserva confirmada", False),
+        ("assistant", "No te preocupes, reserva confirmada", True),
+        ("user", "Sí, tengo la reserva confirmada", True),
+        ("user", "Sí, tengo la reserva confirmada. ¿A qué hora llego?", True),
+    ],
+)
+def test_reservation_intent_requires_affirmative_confirmation_to_close(role, text, confirmed):
+    msgs = [turn(1, "user", "Quiero reservar"), turn(2, role, text)]
+    ev, _ = report(msgs, {"intent": 1})
+    assert ev["rubric"]["evidence"] == ({} if confirmed else {"intent": "msg_1"})
+    assert ev["segment"] == ("neutral" if confirmed else "potencial_lead")
+
+
 def test_invalid_roles_unseen_turns_and_gratitude_do_not_invent_satisfaction():
     msgs = [
         turn(0, "user", "Hola"),
