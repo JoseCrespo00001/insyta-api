@@ -25,10 +25,13 @@ _UNCERTAIN = re.compile(
 )
 _WITHDRAWN = re.compile(
     r"\b(?:no (?:lo |la |me |te |ya ){0,3}(?:quiero|quisiera|necesito|voy a|interesa|compro|puedo|deseo|llevo|reservo|pago)"
-    r"|desist[oí]|cancel[oé]|me arrepentí|mejor no|dejalo|no gracias"
+    r"|desist[oí]|me arrepentí|mejor no|dejalo|no gracias"
     r"|ya (?:lo |la )?(?:compré|pagué|reservé|contraté))\b",
     re.I,
 )
+_CANCELLATION = re.compile(r"\bcancel[oé]\b", re.I)
+_CANCELLATION_CLAUSE_BREAK = re.compile(r"[,.!?;…:\n]|\b(?:pero|sino|aunque|y|e)\b", re.I)
+_NEGATION = re.compile(r"\b(?:no|sin|nunca|tampoco|jamás)\b", re.I)
 _CONFIRMED = re.compile(
     r"\b(?:pago|pedido|compra|reserva) (?:recibido|confirmad[oa]|realizad[oa]|completad[oa])\b",
     re.I,
@@ -50,7 +53,22 @@ def _has_affirmative_confirmation(text: str) -> bool:
         for match in _CONFIRMED.finditer(clause):
             # A reassurance before a comma ("No te preocupes, ...") is independent.
             prefix = clause[: match.start()].rsplit(",", 1)[-1]
-            if not re.search(r"\b(?:no|sin|nunca|tampoco|jamás)\b", prefix, re.I):
+            if not _NEGATION.search(prefix):
+                return True
+    return False
+
+
+_CANCELLATION_NEGATION = re.compile(
+    r"\b(?:no|nunca|tampoco|jamás|ni)\s+"
+    r"(?:(?:me|te|se|lo|la|los|las|le|les|ya|aún|todavía|ayer|hoy)\s+)*\Z",
+    re.I,
+)
+
+
+def _has_affirmative_cancellation(text: str) -> bool:
+    for clause in _CANCELLATION_CLAUSE_BREAK.split(text):
+        for match in _CANCELLATION.finditer(clause):
+            if not _CANCELLATION_NEGATION.search(clause, 0, match.start()):
                 return True
     return False
 
@@ -81,7 +99,10 @@ def ground_evaluation(
                 or _UNCERTAIN.search(text)
                 or any(
                     _has_affirmative_confirmation(content)
-                    or (m["role"] == "user" and _WITHDRAWN.search(content))
+                    or (
+                        m["role"] == "user"
+                        and (_WITHDRAWN.search(content) or _has_affirmative_cancellation(content))
+                    )
                     for m in messages
                     for content in [m.get("content_anonymized") or m.get("content") or ""]
                     if m["seq"] >= seq

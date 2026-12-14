@@ -111,6 +111,36 @@ def test_reservation_intent_requires_affirmative_confirmation_to_close(role, tex
     assert ev["segment"] == ("neutral" if confirmed else "potencial_lead")
 
 
+@pytest.mark.parametrize(
+    ("text", "cancelled"),
+    [
+        ("No cancelé, sigo esperando", False),
+        ("Cancelé la reserva", True),
+        ("No cancelé ayer, pero hoy cancelé la reserva", True),
+        ("No cancelé ayer pero hoy cancelé la reserva", True),
+        ("No cancelé el pedido y cancelé la reserva", True),
+        ("No cancelé el pedido y tampoco cancelé la reserva", False),
+        ("No cancelé el pedido ni cancelé la reserva", False),
+        ("Cancelé la reserva, pero no cancelé el pedido", True),
+        ("Como no podía ir cancelé la reserva", True),
+        ("Como no podía ir tampoco cancelé la reserva", False),
+        ("No la cancelé", False),
+        ("No cancelé el pedido y hoy cancelé la reserva", True),
+    ],
+)
+def test_reservation_intent_closes_on_affirmative_cancellation(text, cancelled):
+    msgs = [turn(1, "user", "Quiero reservar"), turn(2, "user", text)]
+    ev, _ = report(msgs, {"intent": 1})
+    assert ev["rubric"]["evidence"] == ({} if cancelled else {"intent": "msg_1"})
+    assert ev["segment"] == ("neutral" if cancelled else "potencial_lead")
+
+
+def test_denied_cancellation_alone_does_not_create_intent():
+    ev, _ = report([turn(1, "user", "No cancelé, sigo esperando")], {"intent": 1})
+    assert ev["rubric"]["evidence"] == {}
+    assert ev["segment"] == "neutral"
+
+
 def test_invalid_roles_unseen_turns_and_gratitude_do_not_invent_satisfaction():
     msgs = [
         turn(0, "user", "Hola"),
