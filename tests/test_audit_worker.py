@@ -89,10 +89,7 @@ async def test_run_audit_produces_eval_and_message_evals(monkeypatch):
 
     monkeypatch.setattr(audit_worker, "judge_messages", _fake_judge)
 
-    # Prompt 2/4: el audit no tiene flujo → path flowless. Stubeamos la llamada LLM
-    # de sugerencias (el umbral real se testea en test_flowless_suggestions.py). El
-    # fake devuelve una sugerencia con los 4 campos accionables.
-    async def _fake_flowless(stats, examples_by_issue, **kwargs):
+    async def _fake_suggestions(stats, examples_by_issue, **kwargs):
         return [
             {
                 "issue_type": "alucinacion",
@@ -107,7 +104,7 @@ async def test_run_audit_produces_eval_and_message_evals(monkeypatch):
             }
         ]
 
-    monkeypatch.setattr(audit_worker, "generate_flowless_suggestions", _fake_flowless)
+    monkeypatch.setattr(audit_worker, "generate_suggestions", _fake_suggestions)
 
     eng = create_async_engine(TEST_DATABASE_URL, pool_pre_ping=True)
     factory = async_sessionmaker(eng, expire_on_commit=False)
@@ -257,7 +254,6 @@ async def test_run_audit_produces_eval_and_message_evals(monkeypatch):
             assert au.status == "active"
             assert au.report_summary["total"] == 1
             assert len(au.suggestions) >= 1
-            # Prompt 2/4: la sugerencia flowless trae los 4 campos accionables.
             s0 = au.suggestions[0]
             assert {
                 "evidencia",
@@ -265,6 +261,20 @@ async def test_run_audit_produces_eval_and_message_evals(monkeypatch):
                 "parche_prompt",
                 "como_verificar",
             } <= set(s0.keys())
+            improvement = (
+                await s.execute(
+                    text(
+                        "SELECT i.title, i.why, i.status, ic.conversation_id "
+                        "FROM improvements i JOIN improvement_conversations ic "
+                        "ON ic.improvement_id = i.id WHERE i.audit_id = :a"
+                    ),
+                    {"a": audit_id},
+                )
+            ).one()
+            assert improvement.title == s0["title"]
+            assert improvement.why == s0["evidencia"]
+            assert improvement.status == "pending"
+            assert improvement.conversation_id == conv_id
     finally:
         async with factory() as s, s.begin():
             await s.execute(

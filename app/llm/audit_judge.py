@@ -19,9 +19,7 @@ from app.llm.router import FatalLLMError, TransientLLMError
 
 logger = logging.getLogger(__name__)
 
-# Taxonomía canónica de issue_type del judge por-mensaje. Fuente única de verdad:
-# cualquier trigger que filtre por issue_type (p.ej. `unhandled` en workers/audit.py)
-# debe usar valores de acá.
+# Taxonomía de problemas detectados por mensaje.
 ISSUE_TYPES: tuple[str, ...] = (
     "alucinacion",
     "error_politica",
@@ -74,13 +72,13 @@ def _build_user_prompt(
     emphasis: list[str] | None,
     free_text: str | None,
     objective: str | None = None,
-    flow_context: str | None = None,
+    business_context: str | None = None,
 ) -> str:
     lines = []
     if objective:
         lines.append(f"Objetivo de la campaña: {objective}")
-    if flow_context:
-        lines.append(f"Contexto (empresa + flujo esperado):\n{flow_context}")
+    if business_context:
+        lines.append(f"Contexto de la empresa y del cliente:\n{business_context}")
     criteria = audit_criteria(emphasis, free_text)
     if criteria:
         lines.append(criteria)
@@ -189,7 +187,7 @@ async def judge_messages(
     emphasis: list[str] | None = None,
     free_text: str | None = None,
     objective: str | None = None,
-    flow_context: str | None = None,
+    business_context: str | None = None,
     provider: str | None = None,
 ) -> list[MessageVerdict]:
     """Veredictos por mensaje. Motor elegido (`provider`) con fallback."""
@@ -198,7 +196,7 @@ async def judge_messages(
         provider or "anthropic",
         len(messages),
     )
-    user_prompt = _build_user_prompt(messages, emphasis, free_text, objective, flow_context)
+    user_prompt = _build_user_prompt(messages, emphasis, free_text, objective, business_context)
     # Orden de intento según el motor elegido.
     chain = [_deepseek, _anthropic] if provider == "deepseek" else [_anthropic, _openai]
     text = None

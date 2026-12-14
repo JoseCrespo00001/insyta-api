@@ -67,14 +67,14 @@ async def _fake_judge(messages, *, emphasis=None, free_text=None, **kwargs):
     ]
 
 
-async def _fake_flowless(stats, examples_by_issue, **kwargs):
+async def _fake_suggestions(stats, examples_by_issue, **kwargs):
     return []
 
 
 # Stubs (sin LLM). `_run` usa build_router(provider), no LLMRouter directo.
 audit_worker.build_router = lambda provider=None: _FakeRouter()
 audit_worker.judge_messages = _fake_judge
-audit_worker.generate_flowless_suggestions = _fake_flowless
+audit_worker.generate_suggestions = _fake_suggestions
 
 
 async def main() -> None:

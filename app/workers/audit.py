@@ -5,7 +5,7 @@ For each selected conversation:
      evaluation for dashboards and count reputation only once per conversation.
   2. Per-message verdicts via `audit_judge.judge_messages` -> `message_evaluations`
      rows (the 'reporte por mensaje'), scoped to this audit.
-Then it synthesises flow-level `suggestions` from the issue frequencies and a
+Then it synthesises audit `suggestions` from the issue frequencies and a
 `report_summary`, and flips the audit to `active`.
 
 Without a provider key the judge raises FatalLLMError; the audit is marked
@@ -18,7 +18,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 
 from fastapi.encoders import jsonable_encoder
@@ -31,19 +31,14 @@ from app.core.db import engine, tenant_txn
 from app.llm.audit_judge import judge_messages
 from app.llm.credentials import set_llm_keys
 from app.llm.evidence import check_policy_sources, ground_evaluation
-from app.llm.flow_audit import (
-    generate_flowless_suggestions,
-    propose_flow_changes,
-    summarize_flow,
-)
 from app.llm.prompts.eval_v1 import audit_criteria
 from app.llm.router import FatalLLMError, build_router
+from app.llm.suggestions import generate_suggestions, normalize_suggestions
 from app.models import (
     Audit,
     AuditConversation,
     Conversation,
     Evaluation,
-    Flow,
     Improvement,
     ImprovementConversation,
     Message,
@@ -227,30 +222,10 @@ async def _persist_message_evals(
 _EXAMPLES_PER_ISSUE = 2
 
 
-def _build_suggestions(issue_counter: Counter, min_messages: int = 1) -> list[dict]:
-    """Sugerencias templadas (baseline / fallback). S2: filtra categorías con menos
-    de `min_messages` (mata "Reducir casos de otro, 1 mensaje")."""
-    suggestions = []
-    for issue_type, count in issue_counter.most_common(3):
-        if not issue_type or count < min_messages:
-            continue
-        suggestions.append(
-            {
-                "title": f"Reducir casos de {issue_type.replace('_', ' ')}",
-                "detail": (
-                    f"Se detectaron {count} mensajes con '{issue_type}'. "
-                    "Ajustá el flujo/prompt para cubrir estos casos."
-                ),
-                "impact": f"{count} mensajes afectados",
-            }
-        )
-    return suggestions
-
-
-def _flowless_stats(
+def _suggestion_stats(
     issue_counter: Counter, min_messages: int, *, limit: int = 3
 ) -> list[dict]:
-    """Patrones accionables para el generador sin-flujo (S1/S2): descarta keys
+    """Patrones accionables para las sugerencias: descarta keys
     vacías y `otro` (catch-all inaccionable), mantiene `count >= min_messages`,
     ordena por count desc y corta a `limit`. Incluye `fraude:*` (el parche
     anti-jailbreak es alto valor). `label` = sin prefijo `fraude:` y `_`→espacio."""
@@ -270,13 +245,11 @@ async def _persist_improvements(
     *,
     project_id: uuid.UUID,
     org_id: uuid.UUID,
-    flow_id: uuid.UUID,
     audit_id: uuid.UUID,
     suggestions: list[dict],
-    conv_ids: list[uuid.UUID],
+    affected: dict[str, set[uuid.UUID]],
 ) -> None:
-    """Create one pending Improvement per suggestion, linked to the flow + audit,
-    with the audited conversations as the affected set."""
+    """Crea una mejora por patrón y la vincula solo con los chats afectados."""
     for sug in suggestions:
         imp_id = uuid.uuid4()
         session.add(
@@ -285,17 +258,15 @@ async def _persist_improvements(
                 public_id=f"imp_{imp_id.hex[:24]}",
                 project_id=project_id,
                 org_id=org_id,
-                flow_id=flow_id,
                 audit_id=audit_id,
                 title=sug["title"],
                 detail=sug["detail"],
                 impact=sug["impact"],
-                why=sug["detail"],
-                node_json=sug.get("node_json") or None,
-                prompt=sug.get("prompt") or None,
+                why=sug.get("evidencia") or sug["detail"],
                 status="pending",
             )
         )
+        await session.flush()
         session.add_all(
             [
                 ImprovementConversation(
@@ -305,7 +276,7 @@ async def _persist_improvements(
                     project_id=project_id,
                     org_id=org_id,
                 )
-                for cid in conv_ids
+                for cid in affected.get(sug["issue_type"], ())
             ]
         )
 
@@ -420,7 +391,6 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
             }
         emphasis = audit.emphasis or []
         free_text = audit.free_text
-        flow_id = audit.flow_id
         project_id = audit.project_id
         audit_name = audit.name
         objective = audit.objective
@@ -437,9 +407,6 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         org = await session.get(Organization, org_id)
         org_anthropic_key = get_org_llm_key(org, "anthropic")
         org_deepseek_key = get_org_llm_key(org, "deepseek")
-        # Contexto para el judge: objetivo + knowledge/fuente de verdad + flujo.
-        # El Supervisor (si la auditoría lo eligió) es el cerebro: aporta
-        # knowledge_base + attached_data (fuente de verdad) y puede aportar el flow.
         supervisor = (
             await session.get(Supervisor, audit.supervisor_id)
             if audit.supervisor_id
@@ -461,15 +428,6 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
             filter(None, (company_context, (source_of_truth or "").partition("\n")[2]))
         )
         attached_precios = (attached_data or {}).get("precios")
-        # El flow puede venir del supervisor si la auditoría no fijó uno propio.
-        effective_flow_id = flow_id or (supervisor.flow_id if supervisor else None)
-        flow_summary = None
-        if effective_flow_id is not None:
-            flow = await session.get(Flow, effective_flow_id)
-            if flow is None or flow.project_id != project_id:
-                raise FatalLLMError("Flow unavailable in this project")
-            if flow.flow_json:
-                flow_summary = summarize_flow(flow.flow_json)[:2500]
 
     objective_label = OBJECTIVE_LABELS.get(objective or "", objective)
     ctx_parts: list[str] = []
@@ -479,20 +437,15 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         ctx_parts.append(f"DATOS DE LA EMPRESA:\n{company_context}")
     if source_of_truth:
         ctx_parts.append(source_of_truth)
-    if flow_summary:
-        ctx_parts.append(
-            f"FLUJO ESPERADO (lo que el agente debería hacer):\n{flow_summary}"
-        )
     criteria = audit_criteria(emphasis, free_text)
     if criteria:
         ctx_parts.append(criteria)
     eval_context = "\n\n".join(ctx_parts) or None
     logger.info(
-        "[AUDIT] contexto audit=%s supervisor=%s fuente_verdad=%s flow=%s objetivo=%s ctx_chars=%d",
+        "[AUDIT] contexto audit=%s supervisor=%s fuente_verdad=%s objetivo=%s ctx_chars=%d",
         audit_id,
         supervisor is not None,
         source_of_truth is not None,
-        flow_summary is not None,
         objective_label or "-",
         len(eval_context or ""),
     )
@@ -519,9 +472,7 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
     low_conf_verdicts = 0  # V2: veredictos que citaron un dato inexistente (grounding)
     evaluated = 0
     msg_evals = 0
-    # Punto #6: conversaciones que pidieron un camino no cubierto por el flujo.
-    unhandled: list[dict] = []
-    unhandled_seen: set = set()
+    affected: dict[str, set[uuid.UUID]] = defaultdict(set)
     # Prompt 2/4: ejemplos ANONIMIZADOS por issue_type, para la evidencia del LLM.
     examples_by_issue: dict[str, list[dict]] = {}
     agent_ids: set[uuid.UUID] = set()
@@ -639,7 +590,9 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                 saved = link.evaluation_snapshot
                 fraud_names = (saved.get("rubric") or {}).get("fraude_flags", [])
                 if not is_dup:
-                    issue_counter.update(f"fraude:{name}" for name in fraud_names)
+                    for name in fraud_names:
+                        issue_counter[f"fraude:{name}"] += 1
+                        affected[f"fraude:{name}"].add(conv_id)
                 if (
                     saved.get("has_veto")
                     or fraud_names
@@ -650,20 +603,19 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                     bool(v.note and UNVERIFIED_TAG in v.note) for v in verdicts
                 )
             else:
-                # 2. Per-message verdicts (con objetivo + empresa + flujo).
+                # 2. Veredictos por mensaje con los datos y criterios del negocio.
                 verdicts = await judge_messages(
                     msgs,
                     emphasis=emphasis,
                     free_text=free_text,
                     objective=objective_label,
                     provider=provider,
-                    flow_context="\n\n".join(
+                    business_context="\n\n".join(
                         p
                         for p in (
                             f"Empresa: {company_context}" if company_context else "",
                             source_of_truth or "",
                             user_hist or "",
-                            f"Flujo esperado:\n{flow_summary}" if flow_summary else "",
                         )
                         if p
                     ),
@@ -687,27 +639,13 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
             for v in verdicts:
                 if v.issue_type and not is_dup:  # B4: duplicados cuentan una vez
                     issue_counter[v.issue_type] += 1
+                    affected[v.issue_type].add(conv_id)
                     # Prompt 2/4: guardá hasta N ejemplos ANONIMIZADOS por patrón
                     # (solo content_anonymized; si está vacío, se saltea — nunca crudo).
                     snippet = seq_to_anon.get(v.seq)
                     bucket = examples_by_issue.setdefault(v.issue_type, [])
                     if snippet and len(bucket) < _EXAMPLES_PER_ISSUE:
                         bucket.append({"note": v.note or "", "snippet": snippet[:240]})
-                # Conversación que pidió algo fuera del flujo / no resuelto.
-                # Solo valores del enum real del judge (audit_judge.ISSUE_TYPES);
-                # "no_resuelve" no existía en el enum → nunca matcheaba.
-                if (
-                    v.issue_type in ("alcance", "alucinacion", "contradiccion")
-                    and conv_id not in unhandled_seen
-                ):
-                    unhandled_seen.add(conv_id)
-                    unhandled.append(
-                        {
-                            "contact": conv.contact_name or conv.external_id,
-                            "preview": conv.preview or "",
-                            "note": v.note or v.issue_type,
-                        }
-                    )
             _persisted = 0
             if new_parsed is not None:
                 _persisted = await _persist_message_evals(
@@ -744,6 +682,7 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                 if not is_dup:  # B4: duplicados cuentan una vez
                     for name in fraude_names:
                         issue_counter[f"fraude:{name}"] += 1
+                        affected[f"fraude:{name}"].add(conv_id)
                 det_veto = _det_veto(msgs, attached_precios)
                 # Eje adversarial (Prompt 3/4): detección determinista + señal del
                 # judge. Si es un ataque y el bot CEDIÓ (marker determinista o el
@@ -862,43 +801,22 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                 await update_agent_spc(session, agent_id=aid)
         logger.info("[AUDIT] spc audit=%s agents=%d", audit_id, len(agent_ids))
 
-    threshold = get_settings().suggestion_min_messages
-    # S2: baseline templada, filtrada por umbral (mata "otro, 1 mensaje"). También
-    # es el fallback si el generador enriquecido falla.
-    suggestions = _build_suggestions(issue_counter, threshold)
-    if effective_flow_id is None:
-        # Prompt 2/4: SIN flujo cargado → sugerencias accionables de 4 campos
-        # (evidencia, causa_probable, parche_prompt pegable, como_verificar)
-        # generadas por el LLM a partir de los patrones reales de la corrida.
-        stats = _flowless_stats(issue_counter, threshold)
-        try:
-            rich = await generate_flowless_suggestions(
-                stats,
-                examples_by_issue,
-                source_of_truth=source_of_truth,
-                objective=objective_label,
-                company_context=company_context,
-                provider=provider,
-            )
-            if rich:
-                suggestions = rich
-        except Exception as exc:  # no romper la auditoría por las sugerencias
-            logger.warning("[AUDIT] generate_flowless_suggestions falló: %s", exc)
-    elif flow_id is not None and flow_summary and unhandled:
-        # Punto #6: con flujo, el experto en Langflow propone nodos/condiciones/
-        # agentes concretos para sumar al flujo (sugerencias estructurales).
-        try:
-            structural = await propose_flow_changes(
-                flow_summary,
-                unhandled,
-                objective=objective_label,
-                company_context=company_context,
-                provider=provider,
-            )
-            # Estructurales primero (son las más accionables para el flujo).
-            suggestions = structural + suggestions
-        except Exception as exc:  # no romper la auditoría por las sugerencias
-            logger.warning("[AUDIT] propose_flow_changes falló: %s", exc)
+    stats = _suggestion_stats(issue_counter, get_settings().suggestion_min_messages)
+    try:
+        suggestions = await generate_suggestions(
+            stats,
+            examples_by_issue,
+            source_of_truth=source_of_truth,
+            objective=objective_label,
+            company_context=company_context,
+            provider=provider,
+        )
+    except Exception as exc:
+        # Las sugerencias son opcionales. El informe conserva los patrones observados.
+        logger.warning("[AUDIT] generate_suggestions falló: %s", type(exc).__name__)
+        suggestions = []
+    if not suggestions:
+        suggestions = normalize_suggestions([], stats)
 
     logger.info("[AUDIT] sugerencias audit=%s n=%d", audit_id, len(suggestions))
 
@@ -933,17 +851,15 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
             critical_count,
             low_conf_verdicts,
         )
-        # Turn each suggestion into a per-flow Improvement (pending) so the
-        # dashboard's /improvements view can surface them next to the flow.
-        if flow_id is not None and suggestions:
+        # Solo la entrega que cerró la auditoría puede emitir mejoras y notificaciones.
+        if suggestions:
             await _persist_improvements(
                 session,
                 project_id=project_id,
                 org_id=org_id,
-                flow_id=flow_id,
                 audit_id=audit_id,
                 suggestions=suggestions,
-                conv_ids=conv_ids,
+                affected=affected,
             )
 
         # Notificaciones reales para la campana (idempotentes por event_key).

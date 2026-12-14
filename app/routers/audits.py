@@ -16,7 +16,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,7 +29,6 @@ from app.models import (
     AuditConversation,
     Conversation,
     Evaluation,
-    Flow,
     Message,
     MessageEvaluation,
     Organization,
@@ -37,6 +36,7 @@ from app.models import (
     Supervisor,
 )
 from app.routers.reviews import Reviewers, distribute_new_audit, project_reviewers
+from app.routers.supervisors import AuditSettingsInput
 from app.services.celery_app import celery_app
 from app.services.llm_keys import get_org_llm_key, missing_key_detail
 from app.services.report_format import eval_to_camel
@@ -97,15 +97,14 @@ class _Camel(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
 
-class AuditPayload(_Camel):
+class AuditPayload(AuditSettingsInput):
     name: str | None = None
     objective: str | None = None  # leads | ventas | awareness | soporte | agendar
     provider: str | None = None  # anthropic | deepseek
-    flujo_id: str | None = None
-    supervisor_id: str | None = None  # cerebro reusable; aporta flow + defaults
-    conversation_ids: list[str] = []
+    supervisor_id: str | None = None
+    conversation_ids: list[str] = Field(default_factory=list)
     reviewer_ids: list[str] | None = None
-    emphasis: list[str] = []
+    emphasis: list[str] = Field(default_factory=list)
     free_text: str = ""
 
 
@@ -114,22 +113,17 @@ class AuditCreated(_Camel):
     status: str
 
 
-class Suggestion(_Camel):
-    title: str
-    detail: str
-    impact: str
-
-
-class AuditSummary(_Camel):
-    id: str
-    name: str
-    flujo_id: str | None
-    flujo_name: str | None
-    conversation_count: int
-    emphasis: list[str]
-    free_text: str
-    created_at: str
-    status: str
+def _report_suggestions(audit: Audit) -> list[dict]:
+    """Proyecta las recomendaciones históricas al contrato del informe actual."""
+    fields = {
+        "title", "detail", "impact", "issue_type", "count", "evidencia",
+        "causa_probable", "parche_prompt", "como_verificar",
+    }
+    return [
+        {key: value for key, value in item.items() if key in fields}
+        for item in audit.suggestions or []
+        if isinstance(item, dict)
+    ]
 
 
 async def _resolve_project(session: AsyncSession, public_id: str) -> tuple[uuid.UUID, uuid.UUID]:
@@ -179,7 +173,6 @@ async def create_audit(
             detail=missing_key_detail(provider),
         )
 
-    # Supervisor (opcional): aporta flow + defaults de objetivo/énfasis/free_text.
     supervisor = None
     if payload.supervisor_id:
         supervisor = (
@@ -192,32 +185,6 @@ async def create_audit(
         ).scalar_one_or_none()
         if supervisor is None:
             raise HTTPException(status_code=404, detail="Supervisor not found")
-
-    flow_id = None
-    flow_name = None
-    if payload.flujo_id:
-        frow = (
-            await session.execute(
-                select(Flow.id, Flow.name).where(
-                    Flow.public_id == payload.flujo_id, Flow.project_id == project_id
-                )
-            )
-        ).one_or_none()
-        if frow is None:
-            raise HTTPException(status_code=404, detail="Flow not found in project")
-        flow_id, flow_name = frow.id, frow.name
-    # Si la auditoría no fijó flujo, hereda el del supervisor.
-    if flow_id is None and supervisor is not None and supervisor.flow_id is not None:
-        frow = (
-            await session.execute(
-                select(Flow.id, Flow.name).where(
-                    Flow.id == supervisor.flow_id, Flow.project_id == project_id
-                )
-            )
-        ).one_or_none()
-        if frow is None:
-            raise HTTPException(status_code=404, detail="Flow not found in project")
-        flow_id, flow_name = frow.id, frow.name
 
     # Defaults heredados del supervisor cuando el payload no los trae.
     objective = payload.objective or (supervisor.default_objective if supervisor else None)
@@ -245,9 +212,8 @@ async def create_audit(
         public_id=public_id,
         project_id=project_id,
         org_id=org_id,
-        flow_id=flow_id,
         supervisor_id=supervisor.id if supervisor else None,
-        name=(payload.name or "").strip() or f"Auditoría — {flow_name or 'flujo'}",
+        name=(payload.name or "").strip() or "Auditoría de conversaciones",
         objective=(objective or None),
         provider=provider,
         emphasis=emphasis,
@@ -310,24 +276,17 @@ async def list_audits(
     session: AsyncSession = _tenant_session,
 ) -> list[dict]:
     project_id, _ = await _resolve_project(session, project_public_id)
-    rows = (
-        await session.execute(
-            select(Audit, Flow.public_id, Flow.name)
-            .outerjoin(Flow, Flow.id == Audit.flow_id)
-            .where(Audit.project_id == project_id)
-            .order_by(Audit.created_at.desc())
-        )
-    ).all()
+    rows = await session.scalars(
+        select(Audit).where(Audit.project_id == project_id).order_by(Audit.created_at.desc())
+    )
     out = []
-    for audit, flow_public_id, flow_name in rows:
+    for audit in rows:
         summary = audit.report_summary or {}
         out.append(
             {
                 "id": audit.public_id,
                 "name": audit.name,
                 "objective": audit.objective,
-                "flujoId": flow_public_id,
-                "flujoName": flow_name,
                 "conversationCount": audit.conversation_count,
                 "evaluatedCount": audit.evaluated_count,
                 "emphasis": audit.emphasis or [],
@@ -346,7 +305,7 @@ async def list_audits(
                     "resolution": summary.get("resolution"),
                     "failing": [],
                     "conversations": [],
-                    "suggestions": audit.suggestions or [],
+                    "suggestions": _report_suggestions(audit),
                 },
             }
         )
@@ -450,16 +409,11 @@ async def get_audit(
     audit_public_id: str,
     session: AsyncSession = _tenant_session,
 ) -> dict:
-    arow = (
-        await session.execute(
-            select(Audit, Flow.public_id, Flow.name)
-            .outerjoin(Flow, Flow.id == Audit.flow_id)
-            .where(Audit.public_id == audit_public_id)
-        )
-    ).one_or_none()
-    if arow is None:
+    audit = (
+        await session.execute(select(Audit).where(Audit.public_id == audit_public_id))
+    ).scalar_one_or_none()
+    if audit is None:
         raise HTTPException(status_code=404, detail="Audit not found")
-    audit, flow_public_id, flow_name = arow
 
     # Conversations in this audit + their evaluations.
     conv_rows = await _audit_results(session, audit.id)
@@ -628,8 +582,6 @@ async def get_audit(
         "id": audit.public_id,
         "name": audit.name,
         "objective": audit.objective,
-        "flujoId": flow_public_id,
-        "flujoName": flow_name,
         "conversationCount": audit.conversation_count,
         "evaluatedCount": audit.evaluated_count,
         "emphasis": audit.emphasis or [],
@@ -646,6 +598,6 @@ async def get_audit(
             "risk": risk,
             "failing": failing,
             "conversations": conversations,
-            "suggestions": audit.suggestions or [],
+            "suggestions": _report_suggestions(audit),
         },
     }

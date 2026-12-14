@@ -121,7 +121,6 @@ async def test_alembic_round_trip():
             "messages",
             "evaluations",
             "users",
-            "flows",
             "audits",
             "audit_conversations",
             "message_evaluations",
@@ -129,6 +128,7 @@ async def test_alembic_round_trip():
             "improvement_conversations",
         }
         assert expected.issubset(tables), tables
+        assert tables.isdisjoint({"flows", "flow_versions"})
     finally:
         await eng.dispose()
 
@@ -183,3 +183,81 @@ def test_migration_guard_no_ini_fallback(monkeypatch, misconfigured):
     monkeypatch.setattr(context, "config", SimpleNamespace(config_file_name=None), raising=False)
     with pytest.raises(RuntimeError, match="test database"):
         runpy.run_path(str(REPO_ROOT / "migrations/env.py"))
+
+
+@pytest.mark.asyncio
+async def test_retire_graph_preserves_history():
+    engine = create_async_engine(_test_target())
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+    except Exception:
+        await engine.dispose()
+        pytest.skip("PostgreSQL test DB unavailable")
+
+    try:
+        proc = _alembic(["downgrade", "ins249_invitations"])
+        assert proc.returncode == 0, proc.stderr
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("""
+                DO $$
+                DECLARE o uuid; p uuid; f uuid; a uuid; s uuid; g uuid; c uuid; m uuid;
+                BEGIN
+                    INSERT INTO organizations(public_id,slug,name) VALUES ('o26','o26','QA') RETURNING id INTO o;
+                    INSERT INTO projects(public_id,org_id,slug,name) VALUES ('p26',o,'p26','QA') RETURNING id INTO p;
+                    INSERT INTO flows(public_id,project_id,org_id,name,flow_json)
+                        VALUES ('f26',p,o,'QA','{}') RETURNING id INTO f;
+                    INSERT INTO flow_versions(public_id,flow_id,project_id,org_id,version_number,label,flow_json)
+                        VALUES ('v26',f,p,o,1,'QA','{}');
+                    INSERT INTO supervisors(public_id,project_id,org_id,flow_id,name,knowledge_base)
+                        VALUES ('s26',p,o,f,'QA','Manual') RETURNING id INTO s;
+                    INSERT INTO audits(public_id,org_id,project_id,flow_id,supervisor_id,name,status)
+                        VALUES ('a26',o,p,f,s,'QA','active') RETURNING id INTO a;
+                    UPDATE audits SET suggestions='[{"title": "QA", "node_json": "old", "prompt": "old"}, {"parche_prompt": "ok"}]' WHERE id=a;
+                    INSERT INTO agents(public_id,project_id,org_id,slug,name,platform)
+                        VALUES ('g26',p,o,'g26','QA','custom_sdk') RETURNING id INTO g;
+                    INSERT INTO conversations(public_id,project_id,org_id,agent_id,external_id,platform)
+                        VALUES ('c26',p,o,g,'test','custom_sdk') RETURNING id INTO c;
+                    INSERT INTO audit_conversations(audit_id,conversation_id,org_id,project_id,evaluation_snapshot)
+                        VALUES (a,c,o,p,'{"score": 82}');
+                    INSERT INTO improvements(public_id,org_id,project_id,flow_id,audit_id,title,detail,impact,why)
+                        VALUES ('i26',o,p,f,a,'Avisar','Detalle','Alto','Razón') RETURNING id INTO m;
+                    INSERT INTO improvement_conversations(improvement_id,conversation_id,org_id,project_id)
+                        VALUES (m,c,o,p);
+                END $$
+            """)
+            )
+        denied = _alembic(["upgrade", "head"])
+        assert denied.returncode and "recoverable backup" in denied.stderr
+        proc = _alembic(["-x", "graphs_backup=verified", "upgrade", "head"])
+        assert proc.returncode == 0, proc.stderr
+        async with engine.begin() as conn:
+            row = await conn.execute(
+                text("""
+                SELECT i.title, a.public_id, s.knowledge_base, p.public_id, a.suggestions, ac.evaluation_snapshot
+                FROM improvements i JOIN audits a ON a.id=i.audit_id
+                JOIN supervisors s ON a.supervisor_id=s.id JOIN projects p ON p.id=i.project_id
+                JOIN improvement_conversations ic ON ic.improvement_id=i.id
+                JOIN audit_conversations ac ON ac.audit_id=a.id AND ac.conversation_id=ic.conversation_id
+                WHERE i.public_id='i26'
+            """)
+            )
+            assert tuple(row.one()) == (
+                "Avisar",
+                "a26",
+                "Manual",
+                "p26",
+                [{"title": "QA"}, {"parche_prompt": "ok"}],
+                {"score": 82},
+            )
+            assert not await conn.scalar(
+                text("""
+                SELECT count(*) FROM information_schema.columns WHERE table_schema='public'
+                AND (table_name IN ('flows','flow_versions') OR column_name='flow_id'
+                    OR (table_name='improvements' AND column_name IN ('node_json','prompt')))
+            """)
+            )
+            await conn.execute(text("DELETE FROM organizations WHERE public_id='o26'"))
+    finally:
+        await engine.dispose()

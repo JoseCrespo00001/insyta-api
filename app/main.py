@@ -15,7 +15,6 @@ from app.routers import (
     clients,
     conversations,
     dashboard,
-    flows,
     health,
     improvements,
     invitations,
@@ -58,10 +57,6 @@ OPENAPI_TAGS = [
     {
         "name": "uploads",
         "description": "Subida de CSV/export → ingestión (procesa a conversaciones).",
-    },
-    {
-        "name": "flows",
-        "description": "Flujos (Langflow): alta, listado y auditoría del flujo.",
     },
     {
         "name": "audits",
@@ -228,7 +223,6 @@ def create_app() -> FastAPI:
     app.include_router(conversations.router)
     app.include_router(score.router)
     app.include_router(uploads.router)
-    app.include_router(flows.router)
     app.include_router(supervisors.router)
     app.include_router(audits.router)
     app.include_router(reviews.router)

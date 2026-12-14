@@ -1,6 +1,6 @@
 """Credenciales LLM por contexto de ejecución (SOLO keys por-org).
 
-`run_audit` y el flow-audit setean vía `set_llm_keys` la API key que el tenant
+`run_audit` configura vía `set_llm_keys` la API key que el tenant
 cargó desde el front (cifrada en `organizations.*_api_key_encrypted`). Los
 getters devuelven ÚNICAMENTE ese override: NO hay fallback a la key de
 plataforma del `.env` — una org sin key propia no puede gastar la del entorno

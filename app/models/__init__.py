@@ -8,8 +8,6 @@ from __future__ import annotations
 
 from app.models.audits import Audit, AuditConversation, MessageEvaluation
 from app.models.base import Base
-from app.models.flow_versions import FlowVersion
-from app.models.flows import Flow
 from app.models.improvements import Improvement, ImprovementConversation
 from app.models.notifications import Notification
 from app.models.reputation import AgentReputation, UserReputation
@@ -35,8 +33,6 @@ __all__ = [
     "Base",
     "Conversation",
     "Evaluation",
-    "Flow",
-    "FlowVersion",
     "Improvement",
     "ImprovementConversation",
     "Message",

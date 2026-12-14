@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import CurrentUser, get_current_user
 from app.core.db import get_db_with_tenant_context
 from app.models import Audit, ReviewBoard, ReviewCard, User
-from app.routers import audits
+from app.routers import audits, supervisors
 
 BASE = "/api/v1/projects/proj_demo"
 PAYLOAD = {"conversationIds": ["c", "a", "b"], "reviewerIds": ["one", "two"]}
@@ -73,6 +73,7 @@ def api(monkeypatch):
     monkeypatch.setattr(audits.celery_app, "send_task", lambda *a, **kw: events.append("queue"))
     app = FastAPI()
     app.include_router(audits.router)
+    app.include_router(supervisors.router)
     app.dependency_overrides[get_db_with_tenant_context] = lambda: db
     app.dependency_overrides[get_current_user] = lambda: actor
     with TestClient(app) as client:
@@ -144,3 +145,33 @@ def test_non_admin_can_create_without_distribution_but_cannot_assign(api):
         assert client.post(BASE + "/audits", json=payload).status_code == 202
     assert events == ["commit", "queue"] * 2
     assert all(isinstance(call.args[0], Audit) for call in db.add.call_args_list)
+
+
+@pytest.mark.parametrize("key", ["flujoId", "flujo_id", "flow_id", "flowId"])
+def test_unavailable_selection_rejected_before_save_or_dispatch(api, key):
+    client, db, events = api
+    for method, path, data in [
+        ("POST", BASE + "/audits", PAYLOAD),
+        ("POST", BASE + "/supervisors", {"name": "Equipo"}),
+        ("PUT", "/api/v1/supervisors/sup_test", {"name": "Equipo"}),
+    ]:
+        response = client.request(method, path, json={**data, key: "id_privado"})
+        assert response.status_code == 422
+        assert key in response.json()["detail"]
+        assert "id_privado" not in response.text
+    db.execute.assert_not_awaited()
+    db.add.assert_not_called()
+    assert not events
+    assert key not in client.get("/openapi.json").text
+
+
+@pytest.mark.parametrize("value", [None, "", " "])
+def test_empty_legacy_selection_preserves_audit_and_supervisor_settings(api, value):
+    client, _, events = api
+    empty = {"flujoId": value, "flujo_id": value, "flow_id": value}
+    response = client.post(BASE + "/audits", json={**PAYLOAD, **empty})
+    assert response.status_code == 202
+    assert events == ["commit", "queue"]
+    current = {"name": "Equipo", "knowledgeBase": "Ejemplo"}
+    payload = supervisors.SupervisorPayload.model_validate({**current, **empty})
+    assert payload.model_dump(by_alias=True, exclude_none=True) == current

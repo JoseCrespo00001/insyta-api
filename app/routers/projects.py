@@ -145,7 +145,7 @@ async def delete_project(
     project_public_id: str,
     session: AsyncSession = _tenant_session,
 ) -> None:
-    """Soft-delete del proyecto y todo lo suyo (agentes, conversaciones, flujos,
+    """Soft-delete del proyecto y todo lo suyo (agentes, conversaciones,
     auditorías, uploads, mejoras): setea is_deleted=True en toda la cascada. No
     borra filas — la data queda en la DB y las lecturas la filtran."""
     project_id = (

@@ -1,31 +1,25 @@
-"""Improvement endpoints — per-flow improvement proposals + status updates.
-
-Maps to the frontend `FlujoImprovement` type ({title, detail, impact, why,
-conversations[]}). Improvements are produced by audits (see workers/audit.py).
-"""
+"""List project improvements and update their review status."""
 
 from __future__ import annotations
 
-import logging
-
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
 from app.models import (
+    AuditConversation,
     Conversation,
-    Evaluation,
-    Flow,
     Improvement,
     ImprovementConversation,
     Project,
 )
-
-logger = logging.getLogger(__name__)
+from app.services.report_metrics import is_phone_like, visible_score
+from app.services.reputation import client_pseudonym
 
 router = APIRouter(prefix="/api/v1", tags=["improvements"])
+_tenant_session = Depends(get_db_with_tenant_context)
 
 _ALLOWED_STATUS = {"pending", "approved", "rejected", "applied", "measured"}
 
@@ -49,26 +43,35 @@ async def _improvements_payload(
                 Conversation.public_id,
                 Conversation.external_id,
                 Conversation.contact_name,
-                Conversation.preview,
-                Evaluation.score,
+                AuditConversation.evaluation_snapshot,
             )
             .join(
                 Conversation,
                 Conversation.id == ImprovementConversation.conversation_id,
             )
-            .outerjoin(Evaluation, Evaluation.conversation_id == Conversation.id)
+            .join(Improvement, Improvement.id == ImprovementConversation.improvement_id)
+            .outerjoin(
+                AuditConversation,
+                and_(
+                    AuditConversation.audit_id == Improvement.audit_id,
+                    AuditConversation.conversation_id == Conversation.id,
+                ),
+            )
             .where(ImprovementConversation.improvement_id.in_(imp_ids))
         )
     ).all()
     convs_by_imp: dict = {}
     for r in rows:
+        # Sin evidencia de esta auditoría, se desconoce el puntaje del chat.
+        snapshot = r.evaluation_snapshot or {}
+        pseudonym = client_pseudonym(r.external_id)
+        name = r.contact_name if not is_phone_like(r.contact_name) else None
         convs_by_imp.setdefault(r.improvement_id, []).append(
             {
                 "id": r.public_id,
-                "externalId": r.external_id,
-                "contactName": r.contact_name,
-                "preview": r.preview,
-                "score": r.score,
+                "externalId": pseudonym,
+                "contactName": name or pseudonym,
+                "score": visible_score(snapshot.get("score"), snapshot.get("score_final")),
             }
         )
     return [
@@ -79,42 +82,16 @@ async def _improvements_payload(
             "impact": imp.impact,
             "why": imp.why,
             "status": imp.status,
-            "nodeJson": imp.node_json,
-            "prompt": imp.prompt,
             "conversations": convs_by_imp.get(imp.id, []),
         }
         for imp in improvements
     ]
 
 
-@router.get("/flows/{flow_public_id}/improvements", response_model=list[dict])
-async def list_flow_improvements(
-    flow_public_id: str,
-    session: AsyncSession = Depends(get_db_with_tenant_context),
-) -> list[dict]:
-    flow_id = (
-        await session.execute(select(Flow.id).where(Flow.public_id == flow_public_id))
-    ).scalar_one_or_none()
-    if flow_id is None:
-        raise HTTPException(status_code=404, detail="Flow not found")
-    improvements = (
-        (
-            await session.execute(
-                select(Improvement)
-                .where(Improvement.flow_id == flow_id)
-                .order_by(Improvement.created_at.desc())
-            )
-        )
-        .scalars()
-        .all()
-    )
-    return await _improvements_payload(session, list(improvements))
-
-
 @router.get("/projects/{project_public_id}/improvements", response_model=list[dict])
 async def list_project_improvements(
     project_public_id: str,
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
 ) -> list[dict]:
     project_id = (
         await session.execute(
@@ -141,7 +118,7 @@ async def list_project_improvements(
 async def update_improvement_status(
     improvement_public_id: str,
     payload: StatusUpdate,
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    session: AsyncSession = _tenant_session,
 ) -> dict:
     if payload.status not in _ALLOWED_STATUS:
         raise HTTPException(status_code=422, detail="Invalid status")

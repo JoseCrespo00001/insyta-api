@@ -1,9 +1,4 @@
-"""AUD-8.1: auditoría solo-conversaciones (sin flujo).
-
-Sin flow_summary ni precios, el pipeline de rúbrica igual produce un score y un
-segmento a partir del eval holístico + la data de empresa. Documenta que el
-proceso 3 (auditar conversaciones con la data de la empresa, sin flujo) funciona.
-"""
+"""AUD-8.1: puntuación y segmento de una auditoría de conversaciones."""
 
 from __future__ import annotations
 
@@ -24,14 +19,14 @@ def _eval(**kw) -> EvaluationResponse:
         "efficiency": 4,
         "scope_violation": False,
         "topic": "consulta",
-        "summary": "Atención correcta sin flujo cargado.",
+        "summary": "Atención correcta.",
     }
     base.update(kw)
     return EvaluationResponse.model_validate(base)
 
 
-def test_flowless_audit_produces_score_and_segment():
-    # Sin verdicts, sin flow context, sin precios (audit solo-conversaciones).
+def test_audit_produces_score_and_segment():
+    # Sin veredictos ni precios adjuntos.
     rubric = map_eval_to_rubric(_eval(), [], last_turn=3, det_veto=[], fraude_flags=[])
     score = compute_scores(rubric)
     assert score.score_final is not None and score.score_final > 0
@@ -45,8 +40,8 @@ def test_flowless_audit_produces_score_and_segment():
     )
 
 
-def test_flowless_still_flags_veto_from_det():
-    # Aún sin flujo, un CBU inválido del bot (DET) topea el score.
+def test_audit_flags_veto_from_det():
+    # Un CBU inválido del bot (DET) topea el score.
     rubric = map_eval_to_rubric(
         _eval(), [], last_turn=2, det_veto=["A5_cbu_invalido"], fraude_flags=[]
     )

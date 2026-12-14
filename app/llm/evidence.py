@@ -13,7 +13,7 @@ from app.services.verdict_grounding import UNVERIFIED_TAG
 _COMMITMENT = re.compile(
     r"\b(?:(?:quiero|quisiera|necesito|voy a|puedo|deseo|me interesa)\s+"
     r"(?:comprar|reservar|contratar|pagar|hacer (?:el|un) pedido|encargar|agendar)(?:lo|la|los|las|me)?"
-    r"|(?:me )?lo llevo|me llevo|te compro|reservame|reservá|anotame|"
+    r"|(?:me )?lo llevo|me llevo|te compro|res[eé]rvame|reservá|anotame|"
     r"c[oó]mo (?:te )?(?:pago|compro|reservo)|(?:pasame|mandame|enviame) (?:el )?(?:link de pago|alias))\b",
     re.I,
 )

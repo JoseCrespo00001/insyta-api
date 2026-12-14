@@ -17,7 +17,6 @@ from app.models import (
     Audit,
     Conversation,
     Evaluation,
-    Flow,
     Improvement,
     Message,
     MessageEvaluation,
@@ -165,11 +164,6 @@ async def get_dashboard(
                 )
             )
         ).scalar_one()
-        flow_count = (
-            await session.execute(
-                select(func.count(Flow.id)).where(Flow.project_id == p.id)
-            )
-        ).scalar_one()
         open_sugg = (
             await session.execute(
                 select(func.count(Improvement.id)).where(
@@ -196,7 +190,6 @@ async def get_dashboard(
                 "score": rounded_metric(project_quality.avg_score),
                 "scoredConversations": project_quality.scored,
                 "conversations": int(conv_count or 0),
-                "flujos": int(flow_count or 0),
                 "suggestionsOpen": int(open_sugg or 0),
                 "auditStatus": "running" if running else "idle",
                 "lastAuditAt": last_audit.isoformat() if last_audit else None,

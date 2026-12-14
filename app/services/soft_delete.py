@@ -21,9 +21,8 @@ from typing import Any
 from sqlalchemy import ColumnElement, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Agent, Conversation, Flow, Message, Project, Supervisor, Upload
+from app.models import Agent, Conversation, Message, Project, Supervisor, Upload
 from app.models.audits import Audit, AuditConversation, MessageEvaluation
-from app.models.flow_versions import FlowVersion
 from app.models.improvements import Improvement, ImprovementConversation
 from app.models.reputation import AgentReputation, UserReputation
 from app.models.tenancy import Evaluation
@@ -35,8 +34,6 @@ _PROJECT_CHILDREN = (
     Message,
     Evaluation,
     Upload,
-    Flow,
-    FlowVersion,
     Audit,
     AuditConversation,
     MessageEvaluation,
@@ -104,26 +101,3 @@ async def soft_delete_supervisor(
 ) -> None:
     # Leaf: las auditorías lo referencian con SET NULL, no hay subtree.
     await _flag(session, Supervisor, Supervisor.id == supervisor_id)
-
-
-async def soft_delete_flow(session: AsyncSession, flow_id: uuid.UUID) -> None:
-    impr_ids = (
-        (
-            await session.execute(
-                select(Improvement.id)
-                .where(Improvement.flow_id == flow_id)
-                .execution_options(include_deleted=True)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    if impr_ids:
-        await _flag(
-            session,
-            ImprovementConversation,
-            ImprovementConversation.improvement_id.in_(impr_ids),
-        )
-        await _flag(session, Improvement, Improvement.id.in_(impr_ids))
-    await _flag(session, FlowVersion, FlowVersion.flow_id == flow_id)
-    await _flag(session, Flow, Flow.id == flow_id)

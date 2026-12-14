@@ -76,8 +76,7 @@ async def test_two_runs_same_conversation_preserve_report_and_export():
 
     for run, snapshot, score in (history[0], history[1], history[0]):
         header = Mock()
-        header.one_or_none.return_value = (run, None, None)
-        header.scalar_one_or_none.return_value = run.id
+        header.scalar_one_or_none.side_effect = [run, run.id]
         rows = Mock()
         rows.all.return_value = [(conv, Evaluation(score=99), snapshot)]
         verdict = MessageEvaluation(conversation_id=conv.id, label="ok")
@@ -117,6 +116,7 @@ async def test_dispatch_only_after_commit(monkeypatch):
     monkeypatch.setattr(audits.celery_app, "send_task", send)
     payload = audits.AuditPayload(provider="deepseek", conversation_ids=["conv_fake"])
     await audits.create_audit.__wrapped__(None, "proj_fake", payload, session)
+    assert session.add.call_args.args[0].name == "Auditoría de conversaciones"
     link = session.add_all.call_args.args[0][0]
     assert sent == [("app.workers.audit.run_audit", [str(link.audit_id), str(org)])]
 
@@ -190,14 +190,13 @@ async def test_only_winning_delivery_emits_improvements_and_notifications(monkey
         id=uuid.uuid4(),
         org_id=uuid.uuid4(),
         project_id=uuid.uuid4(),
-        flow_id=uuid.uuid4(),
         status="running",
     )
     session = AsyncMock(spec=AsyncSession)
     txn = Mock(return_value=AsyncMock())
     txn.return_value.__aenter__.return_value = session
     session.get.return_value = SimpleNamespace(
-        project_id=run.project_id, public_id="proj", company_context=None, flow_json=None
+        project_id=run.project_id, public_id="proj", company_context=None
     )
     result = Mock()
     result.scalar_one_or_none.side_effect = [run.id, None]
@@ -208,7 +207,7 @@ async def test_only_winning_delivery_emits_improvements_and_notifications(monkey
     monkeypatch.setattr(worker, "set_llm_keys", Mock())
     monkeypatch.setattr(worker, "build_router", Mock())
     monkeypatch.setattr(worker, "_compute_report_summary", AsyncMock(return_value={}))
-    monkeypatch.setattr(worker, "_build_suggestions", Mock(return_value=[{"title": "test"}]))
+    monkeypatch.setattr(worker, "generate_suggestions", AsyncMock(return_value=[{"title": "test"}]))
     improvements, notifications = AsyncMock(), AsyncMock()
     monkeypatch.setattr(worker, "_persist_improvements", improvements)
     monkeypatch.setattr(worker, "create_notification", notifications)
@@ -236,3 +235,44 @@ def test_late_failure_cannot_replace_success(monkeypatch):
         "status": "skipped",
     }
     assert session.execute.call_args.args[0].compile().params["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_supervisor_defaults_applied_to_selected_project_only(monkeypatch):
+    from app.models import Supervisor
+
+    session = AsyncMock(spec=AsyncSession)
+    project, org = uuid.uuid4(), uuid.uuid4()
+    monkeypatch.setattr(audits, "_resolve_project", AsyncMock(return_value=(project, org)))
+    monkeypatch.setattr(audits, "get_org_llm_key", lambda *_: "simulated")
+    send = Mock()
+    monkeypatch.setattr(audits.celery_app, "send_task", send)
+    payload = audits.AuditPayload(
+        supervisor_id="sup_test", conversation_ids=["conv_test"], free_text="Criterios propios"
+    )
+    result = Mock()
+    result.scalar_one_or_none.side_effect = [
+        None,
+        Supervisor(
+            id=uuid.uuid4(),
+            project_id=project,
+            default_objective="ventas",
+            default_emphasis=["tono"],
+            default_free_text="Criterios sugeridos",
+        ),
+    ]
+    result.all.return_value = [SimpleNamespace(id=uuid.uuid4())]
+    session.execute.return_value = result
+    with pytest.raises(audits.HTTPException) as exc:
+        await audits.create_audit.__wrapped__(None, "proj_test", payload, session)
+    assert exc.value.status_code == 404
+    query = session.execute.call_args.args[0].compile(dialect=postgresql.dialect())
+    assert project in query.params.values()
+    send.assert_not_called()
+    await audits.create_audit.__wrapped__(None, "proj_test", payload, session)
+    run = session.add.call_args.args[0]
+    assert run.supervisor_id is not None
+    assert run.objective == "ventas"
+    assert run.emphasis == ["tono"]
+    assert run.free_text == "Criterios propios"
+    send.assert_called_once()

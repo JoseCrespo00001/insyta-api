@@ -1,6 +1,6 @@
 """Audit models — an audit run + its conversation set + per-message verdicts.
 
-An Audit picks a Flow + a set of Conversations + emphasis/free_text, then a
+An Audit picks a set of Conversations + emphasis/free_text, then a
 worker runs the LLM-as-judge to produce a conversation-level Report (composed
 from Evaluations) and a per-message report (`MessageEvaluation`).
 Maps to the frontend `Audit` / `Report` types.
@@ -43,12 +43,6 @@ class Audit(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         ForeignKey("organizations.id", ondelete="CASCADE"),
         nullable=False,
     )
-    flow_id: Mapped[uuid.UUID | None] = mapped_column(
-        PG_UUID(as_uuid=True),
-        ForeignKey("flows.id", ondelete="SET NULL"),
-        nullable=True,
-    )
-    # Supervisor elegido para esta auditoría (hereda flow/knowledge/attached_data/defaults).
     supervisor_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
         ForeignKey("supervisors.id", ondelete="SET NULL"),
@@ -77,7 +71,6 @@ class Audit(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
 
     __table_args__ = (
         Index("ix_audits_project_id_created_at", "project_id", "created_at"),
-        Index("ix_audits_flow_id", "flow_id"),
         CheckConstraint(
             "status IN ('running','active','archived','failed')",
             name="audit_status_enum",

@@ -1,7 +1,7 @@
 """ORM mappings for the multi-tenant core.
 
 RLS is enabled in the migration (not at ORM level) — these models are pure data
-shape. Schema follows the Flujo + Auditoría product model that `insyta-web`
+shape. Schema follows the audit product model that `insyta-web`
 consumes (see `insyta-web/src/lib/projects/types.ts`).
 """
 

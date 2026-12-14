@@ -80,6 +80,22 @@ def test_no_intent_for_ambiguous_or_negative_customer_turn(text):
     assert ev["segment"] == "neutral"
 
 
+@pytest.mark.parametrize("request_text", ["Reservame", "Resérvame"])
+def test_reservation_variants_keep_customer_evidence(request_text):
+    message = f"{request_text} una mesa para dos"
+    ev, _ = report([turn(1, "user", message)], {"intent": 1})
+    assert ev["segment"] == "potencial_lead"
+    assert ev["rubric"]["evidence"] == {"intent": "msg_1"}
+    for role, text in [
+        ("user", f"Si hay lugar, {message.lower()}"),
+        ("user", "¿Hay mesa para dos?"),
+        ("assistant", message),
+    ]:
+        ev, _ = report([turn(1, role, text)], {"intent": 1})
+        assert ev["segment"] == "neutral"
+        assert ev["rubric"]["evidence"] == {}
+
+
 def test_explicit_intent_without_closed_purchase():
     msgs = [turn(1, "user", "Quiero reservar una mesa para dos")]
     ev, _ = report(msgs, {"intent": 1})
@@ -206,7 +222,7 @@ async def test_both_judges_share_criteria_and_only_actual_agent_turns_receive_ve
     )
     monkeypatch.setattr(audit_judge, "_anthropic", fake)
     result = await audit_judge.judge_messages(
-        msgs, emphasis=list(EMPHASIS), free_text="Comprobar condiciones", flow_context=source
+        msgs, emphasis=list(EMPHASIS), free_text="Comprobar condiciones", business_context=source
     )
     assert result == [MessageVerdict(seq=9, label="ok")]
     for prompt in (overall, fake.await_args.args[0]):
@@ -288,8 +304,7 @@ async def test_unknown_resolution_is_null_in_detail_and_blank_in_csv():
     }
     session = AsyncMock(spec=AsyncSession)
     header = Mock()
-    header.one_or_none.return_value = (run, None, None)
-    header.scalar_one_or_none.return_value = run.id
+    header.scalar_one_or_none.side_effect = [run, run.id]
     rows = Mock()
     rows.all.return_value = [(conv, Evaluation(satisfaction=1, resolution=True), snapshot)]
     session.execute.side_effect = [header, rows, [], [], header, rows]
