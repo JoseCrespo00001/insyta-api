@@ -192,7 +192,9 @@ class GlobalReview(BaseModel):
     id: str
     stage: Literal["todo", "doing", "done"]
     version: int
+    assignee_id: str | None
     assignee_name: str | None
+    previous_assignee: bool
     can_move: bool
     needs_intervention: bool | None
     score: int | None
@@ -308,6 +310,7 @@ def _global_query(org_id: uuid.UUID):
             critical.label("critical"),
             ReviewCard.stage,
             ReviewCard.version,
+            ReviewCard.assignee_id.is_not(None).label("has_assignee"),
             User.public_id.label("assignee_id"),
             User.full_name,
             User.role,
@@ -374,7 +377,9 @@ def _global_review(row, actor_sub: str) -> GlobalReview | None:
         id=f"rev_{row.link_id.hex}",
         stage=row.stage or "todo",
         version=row.version or 0,
+        assignee_id=row.assignee_id if assigned else None,
         assignee_name=((row.full_name or "").strip() or row.assignee_id) if assigned else None,
+        previous_assignee=row.has_assignee and not assigned,
         can_move=assigned and row.role != "reader" and row.assignee_sub == actor_sub,
         needs_intervention=alert if alert or complete else None,
         score=visible_score(row.run_score, row.run_score_final),
