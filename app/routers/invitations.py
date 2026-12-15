@@ -65,8 +65,15 @@ class Invitation(_Camel):
     status: Literal["pending", "accepted", "expired"]
 
 
+class Contact(_Camel):
+    id: str
+    email: str
+    role: str
+
+
 class Invitations(_Camel):
     invitations: list[Invitation]
+    contacts: list[Contact]
 
 
 class Created(Invitation):
@@ -94,10 +101,10 @@ class Memberships(_Camel):
     organizations: list[Membership]
 
 
-def _summary(row: ProjectInvitation) -> Invitation:
+def _summary(row: ProjectInvitation, recipient: Contact | None = None) -> Invitation:
     return Invitation(
         id=row.id,
-        email=row.email,
+        email=recipient.email if row.accepted_at and recipient else row.email,
         created_at=row.created_at,
         expires_at=row.expires_at,
         status="accepted"
@@ -130,7 +137,23 @@ async def list_invitations(project_public_id: str, session: Session, actor: Acto
         .where(ProjectInvitation.org_id == actor.org_id, ProjectInvitation.project_id == project)
         .order_by(ProjectInvitation.created_at.desc())
     )
-    return Invitations(invitations=[_summary(row) for row in invitations])
+    members = await session.scalars(
+        select(User).where(User.org_id == actor.org_id).order_by(User.email)
+    )
+    contacts = {
+        member.id: Contact(id=member.public_id, email=member.email, role=member.role)
+        for member in members
+        if has_project_access(member, project)
+    }
+    return Invitations(
+        invitations=[
+            _summary(
+                row, contacts.get(row.accepted_by_user_id) if row.accepted_by_user_id else None
+            )
+            for row in invitations
+        ],
+        contacts=list(contacts.values()),
+    )
 
 
 @router.post(PATH, status_code=201)
@@ -252,12 +275,15 @@ async def accept_invitation(request: Request, payload: Acceptance, identity: Ide
                 public_id=f"usr_{uid.hex[:24]}",
                 supabase_user_id=identity.user_id,
                 email=invite.email,
+                full_name=identity.full_name,
                 org_id=invite.org_id,
                 role="viewer",
                 allowed_project_ids=[str(invite.project_id)],
                 is_primary=primary is None,
             )
             session.add(member)
+            # Insert the membership before updating the invitation's foreign key.
+            await session.flush()
         elif member.role == "reader":
             raise HTTPException(403, "La cuenta solo tiene permiso de lectura.")
         elif not has_project_access(member, invite.project_id):
@@ -267,6 +293,7 @@ async def accept_invitation(request: Request, payload: Acceptance, identity: Ide
             ]
         if identity.full_name and not (member.full_name or "").strip():
             member.full_name = identity.full_name
+        invite.accepted_by_user_id = member.id
         invite.accepted_at = now
         await session.flush()
         return Joined(org_id=invite.org_id, project_id=project, role=member.role)

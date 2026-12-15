@@ -157,6 +157,69 @@ async def test_one_winner_preserves_primary_and_restricts_viewer(isolated):
     }
 
 
+async def test_current_contact_follows_membership_and_preserves_invitation(isolated):
+    client, account, engine = isolated
+    owner, admin = account()
+    guest, identity = account()
+    await provision(client, guest)  # Different organization, same verified subject.
+    org = await provision(client, owner)
+    project_id = await project(client, owner, "Equipo")
+    path = f"projects/{project_id}/invitations"
+    original = identity["email"]
+    invitation = (await client.post(path, headers=owner, json={"email": original})).json()
+    joined = await client.post(
+        "invitations/accept", headers=guest, json={"token": invitation["token"]}
+    )
+    assert joined.status_code == 200
+    current = f"{identity['sub']}@current.invalid"
+    async with engine.begin() as db:
+        member = (
+            await db.execute(
+                text(
+                    "UPDATE users SET email=:current WHERE supabase_user_id=:sub AND org_id=:org "
+                    "RETURNING id, public_id"
+                ),
+                {"current": current, "sub": identity["sub"], "org": uuid.UUID(org)},
+            )
+        ).one()
+    result = (await client.get(path, headers=owner)).json()
+    assert result["invitations"][0]["email"] == current
+    assert len(result["contacts"]) == 2
+    assert {"id": member.public_id, "email": current, "role": "viewer"} in result["contacts"]
+    assert {c["email"] for c in result["contacts"]} == {admin["email"], current}
+    pending = await client.post(path, headers=owner, json={"email": original})
+    assert pending.status_code == 201
+    result = (await client.get(path, headers=owner)).json()
+    assert {i["status"]: i["email"] for i in result["invitations"]} == {
+        "pending": original,
+        "accepted": current,
+    }
+    async with engine.begin() as db:
+        stored = await db.execute(
+            text("SELECT email, accepted_by_user_id FROM project_invitations WHERE id=:id"),
+            {"id": uuid.UUID(invitation["id"])},
+        )
+        assert stored.one() == (original, member.id)
+        await db.execute(
+            text("UPDATE users SET allowed_project_ids='[]' WHERE id=:id"), {"id": member.id}
+        )
+    result = (await client.get(path, headers=owner)).json()
+    assert {c["email"] for c in result["contacts"]} == {admin["email"]}
+    assert {i["email"] for i in result["invitations"]} == {original}
+    async with engine.begin() as db:
+        await db.execute(text("DELETE FROM users WHERE id=:id"), {"id": member.id})
+        stored = await db.execute(
+            text("SELECT email, accepted_by_user_id FROM project_invitations WHERE id=:id"),
+            {"id": uuid.UUID(invitation["id"])},
+        )
+        assert stored.one() == (original, None)
+    result = (await client.get(path, headers=owner)).json()
+    assert {i["status"]: i["email"] for i in result["invitations"]} == {
+        "pending": original,
+        "accepted": original,
+    }
+
+
 async def test_expiration_and_verified_gotrue_identity(isolated):
     client, account, engine = isolated
     owner, _ = account()
@@ -194,6 +257,18 @@ async def test_expiration_and_verified_gotrue_identity(isolated):
         await client.post(accept, headers=guest, json={"token": second["token"]})
     ).status_code == 200
     assert (await client.get("me", headers=guest)).json()["role"] == "viewer"
+    async with engine.begin() as db:
+        await db.execute(
+            text("UPDATE users SET role='reader', email=:email WHERE supabase_user_id=:sub"),
+            {"email": "reader@current.invalid", "sub": identity["sub"]},
+        )
+    assert (await client.get(path, headers=guest)).status_code == 403
+    result = (await client.get(path, headers=owner)).json()
+    assert {i["status"]: i["email"] for i in result["invitations"]} == {
+        "expired": address["email"],
+        "accepted": "reader@current.invalid",
+    }
+    assert {c["role"] for c in result["contacts"]} == {"reader", "owner"}
 
 
 @pytest.mark.parametrize("metadata", [None, 4, [], {"full_name": {}}, {"full_name": "  \0\t"}])
