@@ -45,6 +45,10 @@ class TransientLLMError(_LLMError):
     """La misma solicitud podría funcionar más adelante."""
 
 
+class LLMTimeoutError(TransientLLMError):
+    """Timeout informado por el SDK antes de agotar el plazo total."""
+
+
 class FatalLLMError(_LLMError):
     """La organización debe corregir la configuración o la solicitud."""
 
@@ -85,7 +89,9 @@ def _provider_error(code: int | None) -> _LLMError:
     return FatalLLMError(f"DeepSeek rechazó la solicitud (HTTP {code}).", public=True)
 
 
-async def deepseek_completion(system: str, user: str, *, max_tokens: int | None = None):
+async def deepseek_completion(
+    system: str, user: str, *, max_tokens: int | None = None, retry: bool = True
+):
     """Una sola ruta para evaluación, veredictos y recomendaciones."""
     from openai import APIError, APIStatusError, APITimeoutError, AsyncOpenAI
 
@@ -95,7 +101,9 @@ async def deepseek_completion(system: str, user: str, *, max_tokens: int | None 
             "Falta la API key de DeepSeek. Configurala en Perfil → Proveedores de IA.", public=True
         )
     try:
-        async with AsyncOpenAI(api_key=key, base_url=DEEPSEEK_BASE_URL) as client:
+        async with AsyncOpenAI(
+            api_key=key, base_url=DEEPSEEK_BASE_URL, **({} if retry else {"max_retries": 0})
+        ) as client:
             response = await client.chat.completions.create(
                 model=DEEPSEEK_MODEL,
                 extra_body=DEEPSEEK_OPTIONS,
@@ -108,7 +116,7 @@ async def deepseek_completion(system: str, user: str, *, max_tokens: int | None 
                 **({"max_tokens": max_tokens} if max_tokens is not None else {}),
             )
     except APITimeoutError:
-        raise TransientLLMError(
+        raise LLMTimeoutError(
             "DeepSeek tardó demasiado en responder. Reintentá más tarde.", public=True
         ) from None
     except APIStatusError as exc:

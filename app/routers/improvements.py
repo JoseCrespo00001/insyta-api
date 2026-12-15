@@ -1,22 +1,37 @@
-"""List project improvements and update their review status."""
+"""Project improvements, review status and on-demand reply simulations."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic.alias_generators import to_camel
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import CurrentUser, get_current_user
 from app.core.db import get_db_with_tenant_context
+from app.core.ratelimit import limiter
+from app.llm.credentials import DEEPSEEK_MODEL
+from app.llm.simulation import simulate_reply
 from app.models import (
+    Audit,
     AuditConversation,
     Conversation,
     Improvement,
     ImprovementConversation,
+    Message,
+    MessageEvaluation,
+    Organization,
     Project,
+    Supervisor,
 )
+from app.services.audit_sources import format_source_of_truth
+from app.services.llm_keys import get_org_llm_key, missing_key_detail
 from app.services.report_metrics import is_phone_like, visible_score
 from app.services.reputation import client_pseudonym
+from app.services.validators.cbu import redact_cbus
 
 router = APIRouter(prefix="/api/v1", tags=["improvements"])
 _tenant_session = Depends(get_db_with_tenant_context)
@@ -132,3 +147,140 @@ async def update_improvement_status(
     imp.status = payload.status
     await session.flush()
     return {"id": imp.public_id, "status": imp.status}
+
+
+class SimulationInput(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, str_strip_whitespace=True, extra="forbid")
+    conversation_id: str = Field(min_length=1, max_length=64)
+    message_id: str = Field(min_length=1, max_length=64)
+    instruction: str = Field(min_length=1, max_length=4000)
+
+
+class SimulationResult(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+    audit_id: str
+    conversation_id: str
+    message_id: str
+    customer: str
+    original: str
+    proposed: str
+    model: str
+    source_names: list[str]
+
+
+@router.post("/projects/{project_public_id}/audits/{audit_public_id}/simulate")
+@limiter.limit("10/minute")
+async def simulate(
+    request: Request,
+    project_public_id: str,
+    audit_public_id: str,
+    payload: SimulationInput,
+    identity: Annotated[CurrentUser, Depends(get_current_user)],
+    session: AsyncSession = _tenant_session,
+) -> SimulationResult:
+    """Replay one flagged reply using the current sources and only earlier turns."""
+    stmt = (
+        select(
+            Project.id.label("project_id"),
+            Project.company_context,
+            Audit.status,
+            Audit.supervisor_id,
+            Supervisor.id.label("source_id"),
+            Supervisor.knowledge_base,
+            Supervisor.attached_data,
+            Conversation.id.label("conversation_id"),
+            Message.seq,
+            Message.content.label("original"),
+        )
+        .select_from(Project)
+        .join(Audit, Audit.project_id == Project.id)
+        .join(AuditConversation, AuditConversation.audit_id == Audit.id)
+        .join(Conversation, Conversation.id == AuditConversation.conversation_id)
+        .join(Message, Message.conversation_id == Conversation.id)
+        .join(
+            MessageEvaluation,
+            and_(
+                MessageEvaluation.message_id == Message.id,
+                MessageEvaluation.audit_id == Audit.id,
+                MessageEvaluation.conversation_id == Conversation.id,
+            ),
+        )
+        .outerjoin(
+            Supervisor,
+            and_(
+                Supervisor.id == Audit.supervisor_id,
+                Supervisor.project_id == Project.id,
+                Supervisor.org_id == Project.org_id,
+            ),
+        )
+        .where(
+            Project.org_id == identity.org_id,
+            Project.public_id == project_public_id,
+            Audit.public_id == audit_public_id,
+            Audit.org_id == Project.org_id,
+            AuditConversation.included_in_report.is_(True),
+            Conversation.public_id == payload.conversation_id,
+            Message.public_id == payload.message_id,
+            Message.role == "assistant",
+            MessageEvaluation.label.in_(("warning", "error")),
+        )
+    )
+    for entity in (AuditConversation, Conversation, Message, MessageEvaluation):
+        stmt = stmt.where(entity.org_id == Project.org_id, entity.project_id == Project.id)
+
+    turn = (await session.execute(stmt)).one_or_none()
+    if turn is None:
+        raise HTTPException(404, "El mensaje no pertenece a los hallazgos de esta auditoría.")
+    if turn.status not in {"active", "archived"}:
+        raise HTTPException(409, "Elegí una auditoría terminada.")
+    if turn.supervisor_id and not turn.source_id:
+        raise HTTPException(409, "El supervisor de la auditoría ya no está disponible.")
+
+    sources = {}
+    knowledge = (turn.knowledge_base or "").strip() or (turn.company_context or "").strip()
+    if knowledge:
+        sources["Base de conocimiento"] = redact_cbus(knowledge)
+    format_source_of_truth(turn.attached_data, documents=sources, label_partial=True)
+    if not sources:
+        raise HTTPException(409, "La auditoría necesita fuentes del negocio para simular.")
+
+    rows = await session.execute(
+        select(Message.role, Message.content, Message.content_anonymized)
+        .where(
+            Message.org_id == identity.org_id,
+            Message.project_id == turn.project_id,
+            Message.conversation_id == turn.conversation_id,
+            Message.seq < turn.seq,
+            Message.role.in_(("user", "assistant")),
+        )
+        .order_by(Message.seq)
+    )
+    history = []
+    customer = None
+    for row in rows:
+        if row.role == "user":
+            customer = row.content
+        if not row.content_anonymized:
+            raise HTTPException(409, "El historial no está preparado para simular.")
+        history.append({"role": row.role, "content": redact_cbus(row.content_anonymized)})
+    if not customer or not customer.strip() or not turn.original.strip():
+        raise HTTPException(409, "Falta la consulta del cliente o la respuesta original.")
+    key = get_org_llm_key(await session.get(Organization, identity.org_id), "deepseek")
+    if not key:
+        raise HTTPException(402, missing_key_detail("deepseek"))
+
+    # Return the connection to the pool before waiting for the remote provider.
+    await session.commit()
+    proposed = await simulate_reply(
+        key=key, instruction=payload.instruction, history=history, sources=sources
+    )
+    return SimulationResult(
+        audit_id=audit_public_id,
+        conversation_id=payload.conversation_id,
+        message_id=payload.message_id,
+        customer=customer,
+        original=turn.original,
+        proposed=proposed,
+        model=DEEPSEEK_MODEL,
+        source_names=list(sources),
+    )

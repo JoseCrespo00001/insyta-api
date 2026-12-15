@@ -148,12 +148,15 @@ async def delete_project(
     """Soft-delete del proyecto y todo lo suyo (agentes, conversaciones,
     auditorías, uploads, mejoras): setea is_deleted=True en toda la cascada. No
     borra filas — la data queda en la DB y las lecturas la filtran."""
-    project_id = (
-        await session.execute(select(Project.id).where(Project.public_id == project_public_id))
-    ).scalar_one_or_none()
-    if project_id is None:
+    project = await session.scalar(
+        select(Project).where(Project.public_id == project_public_id).with_for_update()
+    )
+    if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
-    await soft_delete_project(session, project_id)
+    # The unique organization/slug constraint includes archived rows. Use a
+    # reserved prefix outside ProjectCreate's alphabet so the name is reusable.
+    project.slug = f"_deleted_{project.id.hex}"
+    await soft_delete_project(session, project.id)
     await session.commit()
 
 

@@ -307,3 +307,45 @@ async def test_two_orgs_can_use_same_slug():
         await _cleanup_org(su, org_a)
         await _cleanup_org(su, org_b)
         await su.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recreate_after_delete_releases_slug_but_keeps_project_history():
+    if not await _db_available():
+        pytest.skip("schema not applied")
+    su = create_async_engine(TEST_DATABASE_URL, pool_pre_ping=True)
+    await _ensure_rls_role(su)
+    rls = create_async_engine(_rls_url(), pool_pre_ping=True)
+    org_id = await _seed_org(su)
+    try:
+        allowed = []
+        app.dependency_overrides[get_db_with_tenant_context] = _override_with_rls(
+            rls, org_id, allowed
+        )
+        headers = {"Authorization": f"Bearer {_make_token(org_id)}"}
+        name = "Hebra · Instagram y posventa"
+        async with _client() as c:
+            first = await c.post("/api/v1/projects", headers=headers, json={"name": name})
+            assert first.status_code == 201
+            old = first.json()
+            async with su.connect() as conn:
+                allowed.append(await conn.scalar(
+                    text("SELECT id FROM projects WHERE public_id=:pid"), {"pid": old["publicId"]}
+                ))
+            removed = await c.delete(f"/api/v1/projects/{old['publicId']}", headers=headers)
+            assert removed.status_code == 204
+            allowed.clear()  # Owner sin restricciones de proyecto al crear el siguiente.
+            fresh = await c.post("/api/v1/projects", headers=headers, json={"name": name})
+            assert fresh.status_code == 201
+            assert fresh.json()["slug"] == old["slug"]
+            assert fresh.json()["publicId"] != old["publicId"]
+            async with su.connect() as conn:
+                assert await conn.scalar(
+                    text("SELECT is_deleted FROM projects WHERE public_id=:pid"),
+                    {"pid": old["publicId"]},
+                )
+    finally:
+        app.dependency_overrides.clear()
+        await rls.dispose()
+        await _cleanup_org(su, org_id)
+        await su.dispose()
