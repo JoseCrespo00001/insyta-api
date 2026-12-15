@@ -10,14 +10,16 @@ from __future__ import annotations
 import csv
 import io
 import uuid
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
 from app.models import Project
+from app.services.client_contacts import ContactFields, export_contacts, safe_contact_cell
 from app.services.client_profile import (
     get_client_profile,
     list_clients,
@@ -25,6 +27,10 @@ from app.services.client_profile import (
 )
 
 router = APIRouter(prefix="/api/v1", tags=["clients"])
+
+
+def _can_export_contacts(session: AsyncSession) -> bool:
+    return session.info.get("member_role") in {"owner", "admin"}
 
 
 async def _resolve_project_id(session: AsyncSession, public_id: str) -> uuid.UUID:
@@ -60,6 +66,30 @@ async def get_client(
     return profile
 
 
+@router.get(
+    "/projects/{project_public_id}/clients/contacts.csv",
+    response_class=Response,
+    responses={
+        200: {"content": {"text/csv": {}}},
+        204: {"description": "Sin datos de contacto para los campos solicitados."},
+    },
+)
+async def export_contacts_csv(
+    project_public_id: str,
+    session: Annotated[AsyncSession, Depends(get_db_with_tenant_context)],
+    fields: ContactFields = "both",
+) -> Response:
+    project_id = await _resolve_project_id(session, project_public_id)
+    headers = {"Cache-Control": "no-store"}
+    if not _can_export_contacts(session):
+        raise HTTPException(403, "Solo administración puede exportar contactos.", headers=headers)
+    data = await export_contacts(session, project_id, fields)
+    if not data:
+        return Response(status_code=204, headers=headers)
+    headers["Content-Disposition"] = 'attachment; filename="contactos.csv"'
+    return Response(data, media_type="text/csv", headers=headers)
+
+
 @router.get("/projects/{project_public_id}/clients/export.csv")
 async def export_clients_csv(
     project_public_id: str,
@@ -85,10 +115,11 @@ async def export_clients_csv(
             "ultimo_visto",
         ]
     )
+    include_names = _can_export_contacts(session)
     for c in clients:
         writer.writerow(
             [
-                c["display"],
+                safe_contact_cell(c["display"]) if include_names else f"cliente #{c['userKey'][:6]}",
                 c["userKey"],
                 c["conversations"],
                 c["avgScore"] if c["avgScore"] is not None else "",
@@ -105,5 +136,8 @@ async def export_clients_csv(
     return StreamingResponse(
         iter([buf.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
     )

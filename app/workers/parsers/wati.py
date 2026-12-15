@@ -1,7 +1,7 @@
 """WATI CSV parser.
 
 Expected columns:
-    conversation_id, role, content, timestamp
+    conversation_id, role, content, timestamp[, contact_name, contact_phone]
 
 Headers may have a UTF-8 BOM. Timestamps may be ISO 8601 with or without
 timezone; mixed timezones are tolerated (warning logged, value coerced to
@@ -17,6 +17,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from datetime import datetime, timezone
 
+from app.services.client_contacts import normalize_contact_phone
 from app.workers.parsers.base import PARSERS, ConversationDTO, MessageDTO
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,8 @@ def parse(file_bytes: bytes) -> Iterator[ConversationDTO]:
         name = (row.get("contact_name") or "").strip()
         if name and not bucket.contact_name:
             bucket.contact_name = name
+        if not bucket.contact_phone:
+            bucket.contact_phone = normalize_contact_phone(row.get("contact_phone"))
         bucket.messages.append(msg)
         if bucket.started_at is None or ts < bucket.started_at:
             bucket.started_at = ts

@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Conversation, Evaluation, Message
 from app.models.reputation import UserReputation
+from app.services.client_contacts import normalize_contact_phone
 from app.services.report_metrics import (
     average_satisfaction,
     average_score,
@@ -40,7 +41,7 @@ _EPOCH_CUTOFF = datetime(1971, 1, 1, tzinfo=UTC)
 def _display_name(contact_name: str | None, external_id: str) -> str:
     """Nombre a mostrar sin PII: el nombre del contacto si no parece teléfono, si
     no el pseudónimo (B5)."""
-    if contact_name and not is_phone_like(contact_name):
+    if contact_name and not is_phone_like(contact_name) and not normalize_contact_phone(contact_name):
         return contact_name
     return client_pseudonym(external_id)
 

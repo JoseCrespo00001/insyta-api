@@ -32,6 +32,7 @@ import re
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 
+from app.services.client_contacts import normalize_contact_phone
 from app.workers.parsers.base import PARSERS, ConversationDTO, MessageDTO
 
 logger = logging.getLogger(__name__)
@@ -173,14 +174,17 @@ def parse(file_bytes: bytes) -> Iterator[ConversationDTO]:
         return
 
     agent_sender = raw_msgs[0][0]  # el primer remitente = negocio/agente
-    customer = next((s for s, _, _ in raw_msgs if s != agent_sender), agent_sender)
+    customers = {s for s, _, _ in raw_msgs if s != agent_sender}
+    customer = customers.pop() if len(customers) == 1 else None
+    phone = normalize_contact_phone(customer) if customer and customer.startswith("+") else None
 
     # external_id estable: si re-subís el mismo chat, dedupea por (agent, external_id).
     digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
     conv = ConversationDTO(
         external_id=f"wa-{digest}",
         platform="whatsapp",
-        contact_name=customer,
+        contact_name=customer if not phone else None,
+        contact_phone=phone,
         started_at=raw_msgs[0][1],
     )
     for sender, ts, content in raw_msgs:
