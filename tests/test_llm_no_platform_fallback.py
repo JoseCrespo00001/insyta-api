@@ -33,7 +33,7 @@ from app.workers import audit as audit_worker
 
 TEST_DATABASE_URL = os.getenv(
     "TEST_DATABASE_URL",
-    "postgresql+asyncpg://postgres:postgres@localhost:5433/insyta",
+    "postgresql+asyncpg://postgres:postgres@localhost:5433/insyta_test",
 )
 
 
@@ -46,13 +46,9 @@ TEST_DATABASE_URL = os.getenv(
 async def test_getters_ignoran_la_key_de_plataforma_del_env(monkeypatch):
     """Aunque el entorno tenga las keys de plataforma cargadas, los getters
     devuelven None si la org no seteó la suya (no hay fallback)."""
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-plataforma-NO-usar")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-plataforma-NO-usar")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek-plataforma-NO-usar")
     get_settings.cache_clear()
     try:
-        assert credentials.get_anthropic_key() is None
-        assert credentials.get_openai_key() is None
         assert credentials.get_deepseek_key() is None
     finally:
         get_settings.cache_clear()
@@ -62,8 +58,6 @@ async def test_getters_ignoran_la_key_de_plataforma_del_env(monkeypatch):
 async def test_set_llm_keys_es_la_unica_fuente():
     credentials.set_llm_keys(deepseek="sk-org-propia-deepseek")
     assert credentials.get_deepseek_key() == "sk-org-propia-deepseek"
-    # Los otros providers siguen sin key (no se setearon).
-    assert credentials.get_anthropic_key() is None
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +80,7 @@ async def _seed_org_project_conv(
     *,
     org_id: uuid.UUID,
     proj_id: uuid.UUID,
-    with_anthropic_key: bool,
+    with_deepseek_key: bool,
 ) -> str:
     """Org (+/- key cifrada) + project + agent + conversation. Devuelve el
     public_id de la conversación (para el payload del POST)."""
@@ -97,7 +91,7 @@ async def _seed_org_project_conv(
         await s.execute(
             text(
                 "INSERT INTO organizations"
-                "(id, public_id, slug, name, anthropic_api_key_encrypted) "
+                "(id, public_id, slug, name, deepseek_api_key_encrypted) "
                 "VALUES (:id, :pid, :slug, 'Org', :akey)"
             ),
             {
@@ -105,8 +99,8 @@ async def _seed_org_project_conv(
                 "pid": f"org_{org_id.hex[:16]}",
                 "slug": f"o-{org_id.hex[:6]}",
                 "akey": (
-                    encrypt_secret("sk-ant-test-org-key-000000000000")
-                    if with_anthropic_key
+                    encrypt_secret("sk-deepseek-test-org-key-000000000000")
+                    if with_deepseek_key
                     else None
                 ),
             },
@@ -197,7 +191,7 @@ async def test_post_audits_sin_key_de_org_devuelve_402():
     org_id, proj_id = uuid.uuid4(), uuid.uuid4()
     try:
         conv_pid = await _seed_org_project_conv(
-            eng, org_id=org_id, proj_id=proj_id, with_anthropic_key=False
+            eng, org_id=org_id, proj_id=proj_id, with_deepseek_key=False
         )
         app.dependency_overrides[get_db_with_tenant_context] = _override_session(
             eng, org_id
@@ -208,8 +202,8 @@ async def test_post_audits_sin_key_de_org_devuelve_402():
                 json={"conversationIds": [conv_pid]},
             )
         assert r.status_code == 402, r.text
-        assert "API key de Anthropic" in r.json()["detail"]
-        assert "Configuración" in r.json()["detail"]
+        assert "API key de DeepSeek" in r.json()["detail"]
+        assert "Perfil" in r.json()["detail"]
 
         # Fail-fast: no quedó ningún audit encolado/creado.
         factory = async_sessionmaker(eng, expire_on_commit=False)
@@ -240,7 +234,7 @@ async def test_post_audits_con_key_de_org_encola_202(monkeypatch):
     org_id, proj_id = uuid.uuid4(), uuid.uuid4()
     try:
         conv_pid = await _seed_org_project_conv(
-            eng, org_id=org_id, proj_id=proj_id, with_anthropic_key=True
+            eng, org_id=org_id, proj_id=proj_id, with_deepseek_key=True
         )
         app.dependency_overrides[get_db_with_tenant_context] = _override_session(
             eng, org_id
@@ -270,7 +264,7 @@ async def test_post_audits_rate_limit_11_en_un_minuto_devuelve_429(monkeypatch):
     org_id, proj_id = uuid.uuid4(), uuid.uuid4()
     try:
         conv_pid = await _seed_org_project_conv(
-            eng, org_id=org_id, proj_id=proj_id, with_anthropic_key=True
+            eng, org_id=org_id, proj_id=proj_id, with_deepseek_key=True
         )
         app.dependency_overrides[get_db_with_tenant_context] = _override_session(
             eng, org_id
@@ -302,7 +296,7 @@ async def test_worker_run_sin_key_de_org_falla_sin_tocar_la_key_de_plataforma(
     if not await _db_available():
         pytest.skip("DB unavailable")
     # Aunque el entorno tenga la key de plataforma, el worker NO debe usarla.
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-plataforma-NO-usar")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek-plataforma-NO-usar")
     get_settings.cache_clear()
 
     eng = create_async_engine(TEST_DATABASE_URL, pool_pre_ping=True)
@@ -310,7 +304,7 @@ async def test_worker_run_sin_key_de_org_falla_sin_tocar_la_key_de_plataforma(
     audit_id = uuid.uuid4()
     try:
         conv_pid = await _seed_org_project_conv(
-            eng, org_id=org_id, proj_id=proj_id, with_anthropic_key=False
+            eng, org_id=org_id, proj_id=proj_id, with_deepseek_key=False
         )
         factory = async_sessionmaker(eng, expire_on_commit=False)
         monkeypatch.setattr("app.core.db.async_session_factory", factory)
@@ -324,8 +318,8 @@ async def test_worker_run_sin_key_de_org_falla_sin_tocar_la_key_de_plataforma(
             await s.execute(
                 text(
                     "INSERT INTO audits(id, public_id, project_id, org_id, name, status, "
-                    "conversation_count) "
-                    "VALUES (:id, :pid, :proj, :org, 'Audit', 'running', 1)"
+                    "conversation_count, provider) "
+                    "VALUES (:id, :pid, :proj, :org, 'Audit', 'running', 1, 'deepseek')"
                 ),
                 {
                     "id": audit_id,
@@ -351,7 +345,7 @@ async def test_worker_run_sin_key_de_org_falla_sin_tocar_la_key_de_plataforma(
         with pytest.raises(FatalLLMError) as exc_info:
             await audit_worker._run(audit_id, org_id)
         # Error claro y accionable (es lo que run_audit persiste en error_message).
-        assert "API key de Anthropic" in str(exc_info.value)
+        assert "API key de DeepSeek" in str(exc_info.value)
     finally:
         get_settings.cache_clear()
         await _cleanup_org(eng, org_id)

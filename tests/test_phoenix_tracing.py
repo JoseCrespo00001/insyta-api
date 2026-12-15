@@ -44,13 +44,13 @@ class TestSpan:
     def test_span_outside_init_does_not_crash(self):
         # Without init we either get a real proxy or our _NoOpSpan; both must
         # accept set_attribute without raising and never produce broken state.
-        with llm_span("anthropic", "claude-haiku-4-5-20251001") as span:
+        with llm_span("deepseek", "deepseek-flash") as span:
             usage = LLMUsage(model="m", input_tokens=10)
             record_llm_usage(span, usage)
 
     def test_span_after_init_returns_real_span(self):
         init_tracing()
-        with llm_span("anthropic", "claude-haiku-4-5-20251001") as span:
+        with llm_span("deepseek", "deepseek-flash") as span:
             assert not isinstance(span, _NoOpSpan)
             sid = current_span_id()
             assert sid is not None
@@ -65,10 +65,10 @@ class TestSpan:
             cache_read_input_tokens=900,
             cache_creation_input_tokens=0,
             cost_usd=Decimal("0.001"),
-            model="claude-haiku-4-5-20251001",
+            model="deepseek-flash",
             latency_ms=42,
         )
-        with llm_span("anthropic", usage.model) as span:
+        with llm_span("deepseek", usage.model) as span:
             record_llm_usage(span, usage)
             attrs = getattr(span, "attributes", None) or {}
             # Both real (BoundedAttributes) and dict expose `dict()`.
@@ -91,7 +91,7 @@ class TestSpan:
 class TestSpanIdPersistedOnUsage:
     def test_usage_phoenix_span_id_is_stable_inside_span(self):
         init_tracing()
-        with llm_span("anthropic", "claude-haiku-4-5-20251001"):
+        with llm_span("deepseek", "deepseek-flash"):
             sid_a = current_span_id()
             sid_b = current_span_id()
         assert sid_a == sid_b

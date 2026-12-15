@@ -1,4 +1,4 @@
-"""Settings del tenant — API keys de proveedores LLM (Anthropic, DeepSeek).
+"""Credencial de DeepSeek por organización.
 
 Cada key se guarda cifrada (Fernet) en `organizations.{provider}_api_key_encrypted`.
 Nunca se devuelve en claro: GET responde si está configurada + un masked.
@@ -24,6 +24,8 @@ from app.services.secret_crypto import decrypt_secret, encrypt_secret, mask_secr
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["settings"])
+_identity = Depends(get_current_user)
+_tenant_session = Depends(get_db_with_tenant_context)
 
 # provider -> columna cifrada en organizations (fuente única: services/llm_keys).
 _PROVIDER_COL = PROVIDER_KEY_COLUMNS
@@ -72,8 +74,8 @@ def _status(provider: str, enc: str | None) -> LlmKeyStatus:
 
 @router.get("/settings/llm-keys", response_model=list[LlmKeyStatus])
 async def list_llm_keys(
-    current_user: CurrentUser = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    current_user: CurrentUser = _identity,
+    session: AsyncSession = _tenant_session,
 ) -> list[LlmKeyStatus]:
     org = await _get_org(session, current_user.org_id)
     return [_status(prov, getattr(org, col)) for prov, col in _PROVIDER_COL.items()]
@@ -83,8 +85,8 @@ async def list_llm_keys(
 async def set_llm_key(
     provider: str,
     payload: LlmKeyUpdate,
-    current_user: CurrentUser = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    current_user: CurrentUser = _identity,
+    session: AsyncSession = _tenant_session,
 ) -> LlmKeyStatus:
     col = _check_provider(provider)
     key = payload.api_key.strip()
@@ -100,8 +102,8 @@ async def set_llm_key(
 @router.delete("/settings/llm-keys/{provider}", response_model=LlmKeyStatus)
 async def delete_llm_key(
     provider: str,
-    current_user: CurrentUser = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_with_tenant_context),
+    current_user: CurrentUser = _identity,
+    session: AsyncSession = _tenant_session,
 ) -> LlmKeyStatus:
     col = _check_provider(provider)
     org = await _get_org(session, current_user.org_id)

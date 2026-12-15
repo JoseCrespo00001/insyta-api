@@ -33,7 +33,7 @@ from app.llm.audit_judge import MessageVerdict, judge_messages
 from app.llm.credentials import set_llm_keys
 from app.llm.evidence import check_policy_sources, cite_sources, ground_evaluation
 from app.llm.prompts.eval_v1 import audit_criteria
-from app.llm.router import FatalLLMError, build_router
+from app.llm.router import FatalLLMError, build_router, public_llm_error, require_deepseek
 from app.llm.suggestions import generate_suggestions, normalize_suggestions
 from app.models import (
     Audit,
@@ -559,7 +559,7 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         project_id = audit.project_id
         audit_name = audit.name
         objective = redact_cbus(audit.objective)
-        provider = audit.provider or "anthropic"
+        provider = audit.provider or "deepseek"
         logger.info(
             "[AUDIT] start audit=%s org=%s provider=%s convs=%d",
             audit_id,
@@ -570,14 +570,16 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         # API keys del tenant (cifradas → descifradas). SOLO keys por-org: la
         # key de plataforma del .env no existe como fallback (credentials.py).
         local = provider == LOCAL_RULES
+        if len(conv_ids) != audit.conversation_count:
+            raise FatalLLMError("La selección de la auditoría está incompleta.", public=True)
         if local:
             if not local_rules_enabled():
                 raise ValueError("Reglas locales no disponibles en este entorno.")
-            if not conv_ids or len(conv_ids) != audit.conversation_count:
+            if not conv_ids:
                 raise ValueError("La selección de la auditoría está incompleta.")
         else:
+            require_deepseek(provider)
             org = await session.get(Organization, org_id)
-            org_anthropic_key = get_org_llm_key(org, "anthropic")
             org_deepseek_key = get_org_llm_key(org, "deepseek")
         supervisor = (
             await session.get(Supervisor, audit.supervisor_id)
@@ -632,22 +634,9 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
     if local:
         from app.services.validators.comercio import evaluar
     else:
-        # Defensa en profundidad: si al momento de ejecutar la org no tiene key
-        # propia del motor elegido, el audit falla acá con un error claro (run_audit
-        # lo marca "failed") — NUNCA se cae a la key de plataforma del entorno.
-        required_key = org_deepseek_key if provider == "deepseek" else org_anthropic_key
-        if not required_key:
-            raise FatalLLMError(missing_key_detail(provider))
-
-        set_llm_keys(anthropic=org_anthropic_key, deepseek=org_deepseek_key)
-
-        logger.info(
-            "[AUDIT] llm_keys audit=%s anthropic=%s deepseek=%s",
-            audit_id,
-            bool(org_anthropic_key),
-            bool(org_deepseek_key),
-        )
-
+        if not org_deepseek_key:
+            raise FatalLLMError(missing_key_detail(provider), public=True)
+        set_llm_keys(deepseek=org_deepseek_key)
         router = build_router(provider)
     issue_counter: Counter = Counter()
     critical_count = 0  # convs con VETO / fraude / segmento problemático
@@ -671,10 +660,10 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
     for conv_id in conv_ids:
         async with tenant_txn(org_id) as session:
             conv = await session.get(Conversation, conv_id)
-            if conv is None:
-                if local:
-                    raise ValueError("Una conversación seleccionada ya no está disponible.")
-                continue
+            if conv is None or conv.is_deleted:
+                raise FatalLLMError(
+                    "Una conversación seleccionada ya no está disponible.", public=True
+                )
             if conv.project_id != project_id or conv.org_id != org_id:
                 raise FatalLLMError("Conversation unavailable in this project")
             agent_ids.add(conv.agent_id)
@@ -986,8 +975,7 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                         bool(fraud_flags),
                     )
 
-            # Progreso incremental: la barra del front (polling cada 2500ms) sube
-            # conversación a conversación en vez de saltar de 0 a 100.
+            # El contador se confirma en la misma transacción que el resultado del chat.
             processed += 1
             await session.execute(
                 update(Audit)
@@ -1037,7 +1025,7 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
             audit_id,
             status="active",
             conversation_count=len(conv_ids),
-            evaluated_count=len(conv_ids),
+            evaluated_count=processed,
             suggestions=suggestions,
             report_summary=summary,
         ):
@@ -1142,24 +1130,18 @@ def run_audit(self, audit_id: str, org_id: str) -> dict:
     try:
         return asyncio.run(_run_and_dispose(aid, oid))
     except Exception as exc:
-        # CUALQUIER fallo marca la auditoría "failed" en vez de dejarla clavada en
-        # "running" (antes solo se capturaba FatalLLMError, y un bug la colgaba).
-        if isinstance(exc, FatalLLMError):
-            msg = f"Falta la API key del motor: {exc}"
-            logger.warning("[AUDIT] FAILED audit=%s (no LLM key): %s", aid, exc)
-        else:
-            msg = f"{type(exc).__name__}: {exc}"
-            logger.exception("[AUDIT] FAILED audit=%s: %s", aid, exc)
+        msg = public_llm_error(exc)
+        logger.warning("[AUDIT] FAILED audit=%s kind=%s", aid, type(exc).__name__)
 
         async def _fail() -> bool:
             try:
                 async with tenant_txn(oid) as session:
                     return await _finish_running_audit(
-                        session, aid, status="failed", error_message=msg[:1000]
+                        session, aid, status="failed", error_message="public:v1:" + msg[:1000]
                     )
             finally:
                 await engine.dispose()
 
         if not asyncio.run(_fail()):
             return {"audit_id": audit_id, "status": "skipped"}
-        return {"audit_id": audit_id, "status": "failed", "error": str(exc)}
+        return {"audit_id": audit_id, "status": "failed", "error": msg}

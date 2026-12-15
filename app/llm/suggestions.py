@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from app.llm.router import FatalLLMError, TransientLLMError
+from app.llm.router import TransientLLMError, deepseek_completion, require_deepseek
 
 
 def _parse(text: str) -> dict:
@@ -18,62 +18,19 @@ def _parse(text: str) -> dict:
     end = text.rfind("}")
     if start == -1 or end == -1:
         raise TransientLLMError("sugerencias: respuesta sin JSON")
-    return json.loads(text[start : end + 1])
+    try:
+        payload = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        raise TransientLLMError("DeepSeek devolvió sugerencias con formato inválido.", public=True) from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("suggestions"), list):
+        raise TransientLLMError("DeepSeek devolvió sugerencias con formato inválido.", public=True)
+    return payload
 
 
 async def _complete(system: str, user: str, *, max_tokens: int, provider: str) -> str:
-    """Completion de texto con el motor elegido (anthropic | deepseek)."""
-    if provider == "deepseek":
-        from openai import APIError, AsyncOpenAI
-
-        from app.llm.credentials import (
-            DEEPSEEK_BASE_URL,
-            DEEPSEEK_MODEL,
-            DEEPSEEK_OPTIONS,
-            get_deepseek_key,
-        )
-
-        key = get_deepseek_key()
-        if not key:
-            raise FatalLLMError(
-                "API key de DeepSeek no configurada para la organización (sin fallback a la key de plataforma)"
-            )
-        client = AsyncOpenAI(api_key=key, base_url=DEEPSEEK_BASE_URL)
-        try:
-            resp = await client.chat.completions.create(
-                model=DEEPSEEK_MODEL,
-                extra_body=DEEPSEEK_OPTIONS,
-                max_tokens=max_tokens,
-                temperature=0,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-            )
-        except APIError as exc:
-            raise TransientLLMError(f"deepseek propose error: {exc}") from exc
-        return resp.choices[0].message.content or ""
-
-    from anthropic import APIError, AsyncAnthropic
-
-    from app.llm.credentials import get_anthropic_key
-
-    key = get_anthropic_key()
-    if not key:
-        raise FatalLLMError(
-            "API key de Anthropic no configurada para la organización (sin fallback a la key de plataforma)"
-        )
-    client = AsyncAnthropic(api_key=key)
-    try:
-        resp = await client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=max_tokens,
-            system=[{"type": "text", "text": system}],
-            messages=[{"role": "user", "content": user}],
-        )
-    except APIError as exc:
-        raise TransientLLMError(f"anthropic propose error: {exc}") from exc
-    return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+    require_deepseek(provider)
+    response = await deepseek_completion(system, user, max_tokens=max_tokens)
+    return response.choices[0].message.content
 
 
 _ROLE = (
@@ -146,7 +103,7 @@ async def generate_suggestions(
     source_of_truth: str | None = None,
     objective: str | None = None,
     company_context: str | None = None,
-    provider: str = "anthropic",
+    provider: str = "deepseek",
 ) -> list[dict]:
     """Sugerencias 4-campos (evidencia/causa_probable/parche_prompt/como_verificar)
     por patrón. `stats` = [{issue_type,label,count}] ya filtrado por

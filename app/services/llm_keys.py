@@ -16,12 +16,10 @@ from app.services.secret_crypto import decrypt_secret
 
 # provider -> columna cifrada en organizations.
 PROVIDER_KEY_COLUMNS = {
-    "anthropic": "anthropic_api_key_encrypted",
     "deepseek": "deepseek_api_key_encrypted",
 }
 
 _PROVIDER_LABELS = {
-    "anthropic": "Anthropic",
     "deepseek": "DeepSeek",
 }
 
@@ -55,5 +53,5 @@ def missing_key_detail(provider: str) -> str:
     label = _PROVIDER_LABELS.get(provider, provider)
     return (
         f"Tu organización no tiene API key de {label} configurada. "
-        "Cargala en Configuración → API keys."
+        "Cargala en Perfil → Proveedores de IA."
     )

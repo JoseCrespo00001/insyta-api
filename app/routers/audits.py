@@ -12,7 +12,7 @@ import io
 import logging
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
@@ -107,7 +107,7 @@ class _Camel(BaseModel):
 class AuditPayload(AuditSettingsInput):
     name: str | None = None
     objective: str | None = None  # leads | ventas | awareness | soporte | agendar
-    provider: str | None = None  # anthropic | deepseek | reglas-local (local development)
+    provider: Literal["deepseek", "reglas-local"] = "deepseek"
     supervisor_id: str | None = None
     conversation_ids: list[str] = Field(default_factory=list)
     reviewer_ids: list[str] | None = None
@@ -118,6 +118,18 @@ class AuditPayload(AuditSettingsInput):
 class AuditCreated(_Camel):
     audit_id: str
     status: str
+
+
+def _report_error(message: str | None) -> str | None:
+    # En corridas antiguas, el fallo del motor secundario ocultó el error original.
+    if message and "sin fallback" in message.casefold():
+        return "La auditoría falló y no se conservó la causa inicial. Creá una nueva auditoría."
+    if message is None or message == "No se pudo confirmar el envío a la cola.":
+        return message
+    # Las versiones previas guardaban excepciones crudas del proveedor y de la BD.
+    if message.startswith("public:v1:"):
+        return message.removeprefix("public:v1:")
+    return "La auditoría falló. Revisá la configuración antes de volver a intentarlo."
 
 
 def _report_suggestions(audit: Audit) -> list[dict]:
@@ -168,7 +180,7 @@ async def create_audit(
     identity: CurrentUser = _identity,
 ) -> AuditCreated:
     project_id, org_id = await _resolve_project(session, project_public_id)
-    provider = payload.provider or "anthropic"
+    provider = payload.provider
 
     # Guard 402 (fail-fast, ANTES de encolar): sin API key propia del motor
     # elegido no se corre nada — la key de plataforma del .env NUNCA se usa
@@ -211,12 +223,13 @@ async def create_audit(
             select(Conversation.id, Conversation.public_id).where(
                 Conversation.project_id == project_id,
                 Conversation.org_id == org_id,
-                Conversation.public_id.in_(payload.conversation_ids or []),
+                Conversation.is_deleted.is_(False),
+                Conversation.public_id.in_(payload.conversation_ids),
             )
         )
     ).all()
     conv_ids = [r.id for r in conv_rows]
-    if provider == LOCAL_RULES and len(conv_ids) != len(payload.conversation_ids):
+    if len(conv_ids) != len(payload.conversation_ids):
         raise HTTPException(422, "Revisá la selección. Faltan conversaciones o hay duplicados.")
     if not conv_ids:
         raise HTTPException(status_code=400, detail="No valid conversations selected for audit")
@@ -310,7 +323,7 @@ async def list_audits(
                 "freeText": audit.free_text or "",
                 "createdAt": audit.created_at.isoformat(),
                 "status": audit.status,
-                "errorMessage": audit.error_message,
+                "errorMessage": _report_error(audit.error_message),
                 "report": {
                     "total": summary.get("total", 0),
                     "satisfaction": summary.get("satisfaction", {}),
@@ -606,7 +619,7 @@ async def get_audit(
         "freeText": audit.free_text or "",
         "createdAt": audit.created_at.isoformat(),
         "status": audit.status,
-        "errorMessage": audit.error_message,
+        "errorMessage": _report_error(audit.error_message),
         "report": {
             "total": len(conversations),
             "satisfaction": satisfaction,

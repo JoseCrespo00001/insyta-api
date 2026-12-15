@@ -34,7 +34,7 @@ def decrypt_secret(token: str) -> str | None:
 
 
 def mask_secret(plaintext: str) -> str:
-    """sk-ant-...AB12 — para mostrar en la UI sin revelar la key."""
+    """sk-xyz-...AB12 — para mostrar en la UI sin revelar la key."""
     if len(plaintext) <= 8:
         return "••••"
     return f"{plaintext[:6]}…{plaintext[-4:]}"

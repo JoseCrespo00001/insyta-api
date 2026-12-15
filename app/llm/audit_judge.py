@@ -2,8 +2,7 @@
 
 Given a conversation's messages plus the audit's emphasis + free_text, returns a
 verdict per assistant message: a label and, when problematic, the issue
-taxonomy (type/subtype/severity) and a short note. Anthropic Haiku primary,
-OpenAI gpt-4.1-mini fallback. Raises FatalLLMError if no provider key is set.
+taxonomy (type/subtype/severity) and a short note.
 """
 
 from __future__ import annotations
@@ -15,7 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, StrictInt, ValidationError
 
 from app.llm.prompts.eval_v1 import BUSINESS_RULES, audit_criteria, transcript
-from app.llm.router import FatalLLMError, TransientLLMError
+from app.llm.router import TransientLLMError, deepseek_completion, require_deepseek
 
 logger = logging.getLogger(__name__)
 
@@ -97,91 +96,16 @@ def _parse(text: str) -> list[MessageVerdict]:
         if text.startswith("json"):
             text = text[4:].lstrip()
     try:
-        payload = json.loads(text)
-        return _JudgeResponse(**payload).verdicts
-    except (json.JSONDecodeError, ValidationError) as exc:
-        raise TransientLLMError(f"judge returned bad shape: {exc}") from exc
-
-
-async def _anthropic(user_prompt: str) -> str:
-    from anthropic import APIError, AsyncAnthropic
-
-    from app.llm.credentials import get_anthropic_key
-
-    key = get_anthropic_key()
-    if not key:
-        raise FatalLLMError(
-            "API key de Anthropic no configurada para la organización (sin fallback a la key de plataforma)"
-        )
-    client = AsyncAnthropic(api_key=key)
-    try:
-        resp = await client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=2048,
-            system=[{"type": "text", "text": SYSTEM_PROMPT}],
-            messages=[{"role": "user", "content": user_prompt}],
-        )
-    except APIError as exc:
-        raise TransientLLMError(f"anthropic judge error: {exc}") from exc
-    return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
-
-
-async def _openai(user_prompt: str) -> str:
-    from openai import APIError, AsyncOpenAI
-
-    from app.llm.credentials import get_openai_key
-
-    key = get_openai_key()
-    if not key:
-        raise FatalLLMError(
-            "API key de OpenAI no configurada para la organización (sin fallback a la key de plataforma)"
-        )
-    client = AsyncOpenAI(api_key=key)
-    try:
-        resp = await client.chat.completions.create(
-            model="gpt-4.1-mini",
-            temperature=0,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-        )
-    except APIError as exc:
-        raise TransientLLMError(f"openai judge error: {exc}") from exc
-    return resp.choices[0].message.content or ""
+        return _JudgeResponse.model_validate(json.loads(text)).verdicts
+    except (json.JSONDecodeError, ValidationError):
+        raise TransientLLMError(
+            "DeepSeek devolvió veredictos de mensajes con formato inválido.", public=True
+        ) from None
 
 
 async def _deepseek(user_prompt: str) -> str:
-    from openai import APIError, AsyncOpenAI
-
-    from app.llm.credentials import (
-        DEEPSEEK_BASE_URL,
-        DEEPSEEK_MODEL,
-        DEEPSEEK_OPTIONS,
-        get_deepseek_key,
-    )
-
-    key = get_deepseek_key()
-    if not key:
-        raise FatalLLMError(
-            "API key de DeepSeek no configurada para la organización (sin fallback a la key de plataforma)"
-        )
-    client = AsyncOpenAI(api_key=key, base_url=DEEPSEEK_BASE_URL)
-    try:
-        resp = await client.chat.completions.create(
-            model=DEEPSEEK_MODEL,
-            extra_body=DEEPSEEK_OPTIONS,
-            temperature=0,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-        )
-    except APIError as exc:
-        raise TransientLLMError(f"deepseek judge error: {exc}") from exc
-    return resp.choices[0].message.content or ""
+    response = await deepseek_completion(SYSTEM_PROMPT, user_prompt)
+    return response.choices[0].message.content
 
 
 async def judge_messages(
@@ -193,26 +117,10 @@ async def judge_messages(
     business_context: str | None = None,
     provider: str | None = None,
 ) -> list[MessageVerdict]:
-    """Veredictos por mensaje. Motor elegido (`provider`) con fallback."""
-    logger.info(
-        "[AUDIT:MSG] judge provider=%s n_msgs=%d (sin conteo de tokens)",
-        provider or "anthropic",
-        len(messages),
-    )
+    require_deepseek(provider)
+    logger.info("[AUDIT:MSG] judge provider=deepseek n_msgs=%d", len(messages))
     user_prompt = _build_user_prompt(messages, emphasis, free_text, objective, business_context)
-    # Orden de intento según el motor elegido.
-    chain = [_deepseek, _anthropic] if provider == "deepseek" else [_anthropic, _openai]
-    text = None
-    last_exc: Exception | None = None
-    for fn in chain:
-        try:
-            text = await fn(user_prompt)
-            break
-        except (TransientLLMError, FatalLLMError) as exc:
-            last_exc = exc
-            continue
-    if text is None:
-        raise last_exc or FatalLLMError("no judge provider available")
+    text = await _deepseek(user_prompt)
     assistant_seqs = {m["seq"] for m in messages if m["role"] == "assistant"}
     verdicts = []
     for verdict in _parse(text):
@@ -222,5 +130,9 @@ async def judge_messages(
         if verdict.label == "ok":
             verdict = MessageVerdict(seq=verdict.seq, label="ok", policy_basis=verdict.policy_basis)
         verdicts.append(verdict)
+    if assistant_seqs:
+        raise TransientLLMError(
+            "DeepSeek devolvió una evaluación de mensajes incompleta.", public=True
+        )
     logger.info("[AUDIT:MSG] judge devolvió verdicts=%d", len(verdicts))
     return verdicts

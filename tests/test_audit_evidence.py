@@ -220,7 +220,7 @@ async def test_both_judges_share_criteria_and_only_actual_agent_turns_receive_ve
             }
         )
     )
-    monkeypatch.setattr(audit_judge, "_anthropic", fake)
+    monkeypatch.setattr(audit_judge, "_deepseek", fake)
     result = await audit_judge.judge_messages(
         msgs, emphasis=list(EMPHASIS), free_text="Comprobar condiciones", business_context=source
     )
@@ -532,6 +532,7 @@ async def test_worker_compares_payment_before_persisting_without_disclosing_acco
         org_id=uuid.uuid4(),
         project_id=uuid.uuid4(),
         supervisor_id=uuid.uuid4(),
+        conversation_count=1,
         status="running",
     )
     supervisor = Supervisor(
@@ -658,6 +659,7 @@ async def test_worker_rejects_another_supervisors_scope_before_loading_sources(
         org_id=uuid.uuid4(),
         project_id=uuid.uuid4(),
         supervisor_id=uuid.uuid4(),
+        conversation_count=0,
         status="running",
     )
     supervisor = Supervisor(id=run.supervisor_id, project_id=run.project_id, org_id=run.org_id)

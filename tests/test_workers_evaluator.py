@@ -1,7 +1,6 @@
 """Tests for the LLM router + evaluator worker (EQUIP-64).
 
-We never hit real Anthropic/OpenAI in tests. The providers are stubbed so we
-can drive happy-path, retry, fallback, and JSON-validation paths.
+Tests use doubles for the provider and never submit real conversations.
 """
 
 from __future__ import annotations
@@ -9,10 +8,13 @@ from __future__ import annotations
 import asyncio
 import json
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from app.llm.router import (
+    DeepSeekProvider,
     FatalLLMError,
     LLMRouter,
     TransientLLMError,
@@ -20,7 +22,6 @@ from app.llm.router import (
     _parse_evaluation,
 )
 from app.llm.schemas import EvaluationResponse, LLMUsage
-
 
 VALID_PAYLOAD = {
     "score": 80,
@@ -98,16 +99,16 @@ class TestParseEvaluation:
 
 
 class TestCostCalc:
-    def test_haiku_cache_read_cheaper_than_input(self):
+    def test_deepseek_cache_read_cheaper_than_input(self):
         full_input = _calc_cost(
-            "claude-haiku-4-5-20251001",
+            "deepseek-flash",
             input_tokens=1000,
             output_tokens=0,
             cache_read=0,
             cache_write=0,
         )
         full_cache = _calc_cost(
-            "claude-haiku-4-5-20251001",
+            "deepseek-flash",
             input_tokens=1000,
             output_tokens=0,
             cache_read=1000,
@@ -129,35 +130,21 @@ class TestCostCalc:
 
 class TestLLMRouter:
     def test_primary_succeeds(self):
-        primary = FakeProvider(name="anth")
-        fallback = FakeProvider(name="oai")
-        router = LLMRouter(primary=primary, fallback=fallback)
-        parsed, usage = asyncio.run(
-            router.evaluate([{"role": "user", "content": "hi"}])
-        )
+        primary = FakeProvider()
+        router = LLMRouter(primary=primary)
+        parsed, usage = asyncio.run(router.evaluate([{"role": "user", "content": "hi"}]))
         assert primary.calls == 1
-        assert fallback.calls == 0
         assert parsed.score == 80
         assert usage.model == "fake-model"
 
-    def test_falls_back_on_transient(self):
-        primary = FakeProvider(name="anth", raise_exc=TransientLLMError("rate limit"))
-        fallback = FakeProvider(name="oai")
-        router = LLMRouter(primary=primary, fallback=fallback)
-        parsed, usage = asyncio.run(
-            router.evaluate([{"role": "user", "content": "hi"}])
-        )
-        assert primary.calls == 1
-        assert fallback.calls == 1
-        assert parsed.score == 80
-
-    def test_fatal_does_not_fall_back(self):
-        primary = FakeProvider(name="anth", raise_exc=FatalLLMError("auth"))
-        fallback = FakeProvider(name="oai")
-        router = LLMRouter(primary=primary, fallback=fallback)
-        with pytest.raises(FatalLLMError):
+    @pytest.mark.parametrize("failure", [TransientLLMError("rate limit"), FatalLLMError("auth")])
+    def test_failure_propagates_without_changing_provider(self, failure):
+        primary = FakeProvider(raise_exc=failure)
+        router = LLMRouter(primary=primary)
+        with pytest.raises(type(failure)) as caught:
             asyncio.run(router.evaluate([{"role": "user", "content": "hi"}]))
-        assert fallback.calls == 0
+        assert primary.calls == 1
+        assert caught.value is failure
 
 
 class TestCacheHitRateMetric:
@@ -170,8 +157,44 @@ class TestCacheHitRateMetric:
             cache_read_input_tokens=900,
             cache_creation_input_tokens=0,
             cost_usd=Decimal("0.001"),
-            model="claude-haiku-4-5-20251001",
+            model="deepseek-flash",
             latency_ms=100,
         )
         rate = usage.cache_read_input_tokens / max(1, usage.input_tokens)
         assert rate > 0.7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [["dato privado"], "dato privado"])
+async def test_remote_evaluation_drops_only_unknown_root_keys(monkeypatch, extra):
+    payload = {**VALID_PAYLOAD, "evidence": {"policy": 1}, "unexpected": extra}
+    response = SimpleNamespace(
+        usage=None,
+        choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))],
+    )
+    send = AsyncMock(return_value=response)
+    monkeypatch.setattr("app.llm.router.deepseek_completion", send)
+    parsed, _ = await DeepSeekProvider().evaluate([])
+    assert parsed.evidence.policy == 1
+    assert parsed.score == 80
+    assert "unexpected" not in parsed.model_dump()
+    assert "dato privado" not in parsed.model_dump_json()
+    send.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [{"score": 101}, {"score": "80"}, {"score": True}, {"evidence": {"policy": "1"}}, {"tone": []}],
+)
+def test_remote_extras_cannot_hide_invalid_evaluation(invalid):
+    raw = json.dumps({**VALID_PAYLOAD, "unexpected": ["privado"], **invalid})
+    with pytest.raises(TransientLLMError) as caught:
+        _parse_evaluation(raw, allow_extra_fields=True)
+    assert "privado" not in str(caught.value)
+
+
+def test_remote_extras_cannot_hide_missing_field():
+    payload = {**VALID_PAYLOAD, "unexpected": "texto"}
+    del payload["summary"]
+    with pytest.raises(TransientLLMError):
+        _parse_evaluation(json.dumps(payload), allow_extra_fields=True)

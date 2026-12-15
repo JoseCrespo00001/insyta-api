@@ -26,12 +26,12 @@ def _reset_fernet_cache():
 
 class TestRoundtrip:
     def test_encrypt_then_decrypt_returns_original(self):
-        plaintext = "sk-ant-api03-supersecret-value"
+        plaintext = "sk-xyz-api03-supersecret-value"
         token = encrypt_secret(plaintext)
         assert decrypt_secret(token) == plaintext
 
     def test_ciphertext_is_not_plaintext(self):
-        plaintext = "sk-ant-api03-supersecret-value"
+        plaintext = "sk-xyz-api03-supersecret-value"
         token = encrypt_secret(plaintext)
         assert plaintext not in token
 
@@ -57,7 +57,7 @@ class TestDecryptFailsSafe:
         assert decrypt_secret("") is None
 
     def test_tampered_token_returns_none(self):
-        token = encrypt_secret("sk-ant-real")
+        token = encrypt_secret("sk-xyz-real")
         tampered = token[:-4] + "AAAA"
         assert decrypt_secret(tampered) is None
 
@@ -69,7 +69,7 @@ class TestKeyDerivation:
         from app.core import config
 
         # Cifrar bajo el secret actual.
-        token = encrypt_secret("sk-ant-real")
+        token = encrypt_secret("sk-xyz-real")
 
         # Forzar un jwt_secret distinto y limpiar caches.
         config.get_settings.cache_clear()
@@ -92,8 +92,8 @@ class TestKeyDerivation:
 
 class TestMask:
     def test_masks_long_secret(self):
-        masked = mask_secret("sk-ant-api03-1234567890")
-        assert masked.startswith("sk-ant")
+        masked = mask_secret("sk-xyz-api03-1234567890")
+        assert masked.startswith("sk-xyz")
         assert masked.endswith("7890")
         assert "1234567890" not in masked
 

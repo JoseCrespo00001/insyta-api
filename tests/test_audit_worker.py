@@ -121,14 +121,14 @@ async def test_run_audit_produces_eval_and_message_evals(monkeypatch):
             await s.execute(
                 text(
                     "INSERT INTO organizations"
-                    "(id, public_id, slug, name, anthropic_api_key_encrypted) "
+                    "(id, public_id, slug, name, deepseek_api_key_encrypted) "
                     "VALUES (:id, :pid, :slug, 'Org', :akey)"
                 ),
                 {
                     "id": org_id,
                     "pid": f"org_{org_id.hex[:16]}",
                     "slug": f"o-{org_id.hex[:6]}",
-                    "akey": encrypt_secret("sk-ant-test-org-key-000000000000"),
+                    "akey": encrypt_secret("sk-test-org-key-000000000000"),
                 },
             )
             await s.execute(
@@ -337,8 +337,24 @@ async def test_judge_failure_midway_persists_prior_convs_and_does_not_activate(
         audit_worker, "build_router", lambda provider=None: _FakeRouter()
     )
 
+    real_load = audit_worker._load_audit_conversations
+
+    async def ordered_chats(session, run_id):
+        run, ids = await real_load(session, run_id)
+        assert set(ids) == {conv_ok, conv_boom}
+        return run, [conv_ok, conv_boom]
+
+    monkeypatch.setattr(audit_worker, "_load_audit_conversations", ordered_chats)
+
     async def _judge_fails_on_boom(messages, **kwargs):
         if any("BOOM" in (m.get("content") or "") for m in messages):
+            # Otra sesión ya observa el primer resultado antes de terminar el segundo.
+            async with factory() as observer:
+                progress = (await observer.execute(
+                    text("SELECT status, evaluated_count FROM audits WHERE id = :a"),
+                    {"a": audit_id},
+                )).one()
+                assert tuple(progress) == ("running", 1)
             raise FatalLLMError("judge reventó en esta conversación")
         return []
 
@@ -360,14 +376,14 @@ async def test_judge_failure_midway_persists_prior_convs_and_does_not_activate(
             await s.execute(
                 text(
                     "INSERT INTO organizations"
-                    "(id, public_id, slug, name, anthropic_api_key_encrypted) "
+                    "(id, public_id, slug, name, deepseek_api_key_encrypted) "
                     "VALUES (:id, :pid, :slug, 'Org', :akey)"
                 ),
                 {
                     "id": org_id,
                     "pid": f"org_{org_id.hex[:16]}",
                     "slug": f"o-{org_id.hex[:6]}",
-                    "akey": encrypt_secret("sk-ant-test-org-key-000000000000"),
+                    "akey": encrypt_secret("sk-test-org-key-000000000000"),
                 },
             )
             await s.execute(
@@ -439,7 +455,7 @@ async def test_judge_failure_midway_persists_prior_convs_and_does_not_activate(
                     },
                 )
 
-        with pytest.raises(FatalLLMError):
+        with pytest.raises(FatalLLMError, match="judge reventó"):
             await audit_worker._run(audit_id, org_id)
 
         async with factory() as s:
@@ -452,19 +468,11 @@ async def test_judge_failure_midway_persists_prior_convs_and_does_not_activate(
             ).scalar_one_or_none()
             assert boom_eval is None
 
-            # El audit NO pasó a 'active' (quedó 'running' — el bloque final no corrió).
-            status = (
-                await s.execute(
-                    text("SELECT status FROM audits WHERE id = :a"), {"a": audit_id}
-                )
-            ).scalar_one()
-            assert status == "running"
-
-            # No se afirma sobre conv_ok: el orden de iteración no está garantizado
-            # (_load_audit_conversations no tiene ORDER BY). Si 'ok' se procesa antes
-            # que 'boom', su eval persiste (parcial); si 'boom' va primero, no llega a
-            # 'ok'. En ambos casos valen los dos invariantes ya asertados:
-            # la eval de BOOM no queda y el audit no pasa a 'active'.
+            progress = (await s.execute(
+                text("SELECT status, evaluated_count FROM audits WHERE id = :a"),
+                {"a": audit_id},
+            )).one()
+            assert tuple(progress) == ("running", 1)
     finally:
         async with factory() as s, s.begin():
             await s.execute(

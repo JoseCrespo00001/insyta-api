@@ -46,10 +46,6 @@ class Settings(BaseSettings):
     celery_broker_url: str = Field(default="redis://localhost:6380/1")
     celery_result_backend: str = Field(default="redis://localhost:6380/2")
 
-    anthropic_api_key: str | None = None
-    openai_api_key: str | None = None
-    deepseek_api_key: str | None = None
-
     jwt_secret: str = Field(default="change-me")
     jwt_algorithm: str = Field(default="HS256")
     jwt_expiration_minutes: int = Field(default=60)

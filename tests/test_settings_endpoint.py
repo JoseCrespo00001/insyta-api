@@ -33,7 +33,7 @@ from app.services import secret_crypto  # noqa: E402
 
 TEST_DATABASE_URL = os.getenv(
     "TEST_DATABASE_URL",
-    "postgresql+asyncpg://postgres:postgres@localhost:5433/insyta",
+    "postgresql+asyncpg://postgres:postgres@localhost:5433/insyta_test",
 )
 RLS_ROLE = "insyta_rls_test"
 RLS_PASSWORD = "rls-test-pw"
@@ -47,7 +47,7 @@ async def _db_available() -> bool:
                 text(
                     "SELECT column_name FROM information_schema.columns "
                     "WHERE table_name='organizations' "
-                    "AND column_name='anthropic_api_key_encrypted'"
+                    "AND column_name='deepseek_api_key_encrypted'"
                 )
             )
             return res.scalar_one_or_none() is not None
@@ -106,7 +106,7 @@ async def _set_raw_encrypted(su: AsyncEngine, org_id: uuid.UUID, value: str) -> 
     async with su.begin() as conn:
         await conn.execute(
             text(
-                "UPDATE organizations SET anthropic_api_key_encrypted = :v "
+                "UPDATE organizations SET deepseek_api_key_encrypted = :v "
                 "WHERE id = :id"
             ),
             {"v": value, "id": org_id},
@@ -192,17 +192,16 @@ async def test_set_get_delete_lifecycle():
         token = _make_token(org_id)
         headers = {"Authorization": f"Bearer {token}"}
         async with _client() as c:
-            # Estado inicial: no configurada.
+            # DeepSeek es la única credencial soportada.
             r = await c.get("/api/v1/settings/llm-keys", headers=headers)
             assert r.status_code == 200
-            anthropic = next(k for k in r.json() if k["provider"] == "anthropic")
-            assert anthropic["configured"] is False
+            assert r.json() == [{"provider": "deepseek", "configured": False, "masked": None}]
 
             # PUT key → configured + masked, sin revelar la key.
             r = await c.put(
-                "/api/v1/settings/llm-keys/anthropic",
+                "/api/v1/settings/llm-keys/deepseek",
                 headers=headers,
-                json={"apiKey": "sk-ant-api03-supersecreta-1234"},
+                json={"apiKey": "sk-deepseek-api03-supersecreta-1234"},
             )
             assert r.status_code == 200
             body = r.json()
@@ -211,11 +210,11 @@ async def test_set_get_delete_lifecycle():
 
             # GET refleja configured=True.
             r = await c.get("/api/v1/settings/llm-keys", headers=headers)
-            anthropic = next(k for k in r.json() if k["provider"] == "anthropic")
-            assert anthropic["configured"] is True
+            deepseek = next(k for k in r.json() if k["provider"] == "deepseek")
+            assert deepseek["configured"] is True
 
             # DELETE → vuelve a no configurada.
-            r = await c.delete("/api/v1/settings/llm-keys/anthropic", headers=headers)
+            r = await c.delete("/api/v1/settings/llm-keys/deepseek", headers=headers)
             assert r.status_code == 200
             assert r.json()["configured"] is False
     finally:
@@ -242,7 +241,7 @@ async def test_invalid_provider_returns_404():
             r = await c.put(
                 "/api/v1/settings/llm-keys/no-existe",
                 headers={"Authorization": f"Bearer {token}"},
-                json={"apiKey": "sk-ant-api03-valida-1234"},
+                json={"apiKey": "sk-deepseek-api03-valida-1234"},
             )
         assert r.status_code == 404
     finally:
@@ -267,7 +266,7 @@ async def test_short_key_returns_422():
         token = _make_token(org_id)
         async with _client() as c:
             r = await c.put(
-                "/api/v1/settings/llm-keys/anthropic",
+                "/api/v1/settings/llm-keys/deepseek",
                 headers={"Authorization": f"Bearer {token}"},
                 json={"apiKey": "short"},
             )
@@ -302,9 +301,9 @@ async def test_corrupt_encrypted_key_reads_as_not_configured():
                 headers={"Authorization": f"Bearer {token}"},
             )
         assert r.status_code == 200
-        anthropic = next(k for k in r.json() if k["provider"] == "anthropic")
-        assert anthropic["configured"] is False
-        assert anthropic["masked"] is None
+        deepseek = next(k for k in r.json() if k["provider"] == "deepseek")
+        assert deepseek["configured"] is False
+        assert deepseek["masked"] is None
     finally:
         app.dependency_overrides.clear()
         await _cleanup_org(su, org_id)

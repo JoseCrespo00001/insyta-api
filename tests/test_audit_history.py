@@ -191,6 +191,7 @@ async def test_only_winning_delivery_emits_improvements_and_notifications(monkey
         org_id=uuid.uuid4(),
         project_id=uuid.uuid4(),
         status="running",
+        conversation_count=0,
     )
     session = AsyncMock(spec=AsyncSession)
     txn = Mock(return_value=AsyncMock())
@@ -276,3 +277,24 @@ async def test_supervisor_defaults_applied_to_selected_project_only(monkeypatch)
     assert run.emphasis == ["tono"]
     assert run.free_text == "Criterios propios"
     send.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["conv_missing", "conv_valid"])
+async def test_reject_partial_or_duplicate_selection_before_dispatch(monkeypatch, other):
+    session = AsyncMock(spec=AsyncSession)
+    monkeypatch.setattr(
+        audits, "_resolve_project", AsyncMock(return_value=(uuid.uuid4(), uuid.uuid4()))
+    )
+    monkeypatch.setattr(audits, "get_org_llm_key", lambda *_: "simulated")
+    rows = Mock()
+    rows.all.return_value = [SimpleNamespace(id=uuid.uuid4())]
+    session.execute.return_value = rows
+    dispatch = Mock()
+    monkeypatch.setattr(audits.celery_app, "send_task", dispatch)
+    payload = audits.AuditPayload(conversation_ids=["conv_valid", other])
+    with pytest.raises(audits.HTTPException) as exc:
+        await audits.create_audit.__wrapped__(None, "proj_test", payload, session)
+    assert exc.value.status_code == 422
+    session.add.assert_not_called()
+    dispatch.assert_not_called()

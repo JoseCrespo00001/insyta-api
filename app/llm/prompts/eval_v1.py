@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-PROMPT_VERSION = "v1.2"
+PROMPT_VERSION = "v1.3"
 
 EMPHASIS = {
     "resolucion": "Resolución de la necesidad y pendientes concretos",
@@ -66,7 +66,8 @@ criterios aplicables del negocio. No exijas una venta en una consulta de soporte
 - escalated: booleano, hubo una transferencia efectiva a una persona.
 - efficiency: entero 1..5 según los turnos necesarios, 3 si no se puede determinar.
 - scope_violation: booleano, el agente actuó fuera de su rol.
-- topic: tema breve. summary: 1 a 3 frases con motivo, evidencia observable,
+- topic: texto breve de hasta 128 caracteres.
+- summary: texto de 1 a 3 frases con motivo, evidencia observable,
   respuesta y pendientes. Expresá incertidumbre y diferenciá inferencia de hecho.
 - evidence: objeto con las siguientes claves. Cada valor es el entero seq exacto
   del mensaje que respalda la señal, o null si no hay respaldo. Nunca inventes seq.
@@ -79,7 +80,10 @@ criterios aplicables del negocio. No exijas una venta en una consulta de soporte
   resolution: turno que muestra el resultado o la gestión aún pendiente.
   policy: respuesta del agente contrastable con una norma explícita de la empresa.
 Si faltan indicios usá null en la evidencia y false en los booleanos correspondientes.
-No agregues otras claves ni Markdown."""
+El objeto raíz debe tener exactamente estas claves JSON: score, resolution,
+satisfaction, tone, frustration, escalated, efficiency, scope_violation, topic,
+summary, evidence. Solo evidence puede contener intent, policy y los números de
+turno. Usá números y booleanos sin comillas. No agregues otras claves ni Markdown."""
 )
 
 

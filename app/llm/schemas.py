@@ -62,7 +62,7 @@ class EvidenceTurns(BaseModel):
 
 
 class EvaluationResponse(BaseModel):
-    """Strict shape we expect Claude/OpenAI to emit."""
+    """Strict shape of the remote evaluation."""
 
     model_config = ConfigDict(extra="forbid")
 
