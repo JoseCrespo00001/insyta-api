@@ -609,6 +609,7 @@ async def get_audit(
     escalations = summary.get("escalations")
 
     return {
+        "supportsImprovementValidation": True,
         "id": audit.public_id,
         "name": audit.name,
         "provider": audit.provider,

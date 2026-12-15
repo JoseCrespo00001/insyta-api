@@ -81,7 +81,9 @@ async def test_two_runs_same_conversation_preserve_report_and_export():
         rows.all.return_value = [(conv, Evaluation(score=99), snapshot)]
         verdict = MessageEvaluation(conversation_id=conv.id, label="ok")
         session.execute.side_effect = [header, rows, [(verdict, "msg_fake")], [], header, rows]
-        report = (await audits.get_audit(run.public_id, session))["report"]
+        detail = await audits.get_audit(run.public_id, session)
+        assert detail["supportsImprovementValidation"] is True
+        report = detail["report"]
         query = session.execute.call_args_list[-3].args[0].compile(dialect=postgresql.dialect())
         assert run.id in query.params.values()
         assert "evaluation_snapshot IS NULL" in str(query)

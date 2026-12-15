@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -14,7 +17,7 @@ from app.core.auth import CurrentUser, get_current_user
 from app.core.db import get_db_with_tenant_context
 from app.core.ratelimit import limiter
 from app.llm.credentials import DEEPSEEK_MODEL
-from app.llm.simulation import simulate_reply
+from app.llm.simulation import Assessment, judge_replies, simulate_reply
 from app.models import (
     Audit,
     AuditConversation,
@@ -168,17 +171,52 @@ class SimulationResult(BaseModel):
     source_names: list[str]
 
 
-@router.post("/projects/{project_public_id}/audits/{audit_public_id}/simulate")
-@limiter.limit("10/minute")
-async def simulate(
-    request: Request,
+class ValidationInput(SimulationInput):
+    criterion: str = Field(min_length=1, max_length=1000)
+
+
+class ValidationResult(SimulationResult):
+    criterion: str
+    before: Assessment
+    after: Assessment
+    source_version: str
+
+
+@dataclass(repr=False)
+class _Turn:
+    customer: str
+    original: str
+    anonymized: str | None
+    history: list[dict]
+    sources: dict[str, str]
+    key: str
+
+    async def simulate(self, audit_id: str, payload: SimulationInput) -> SimulationResult:
+        proposed = await simulate_reply(
+            key=self.key,
+            instruction=payload.instruction,
+            history=self.history,
+            sources=self.sources,
+        )
+        return SimulationResult(
+            audit_id=audit_id,
+            conversation_id=payload.conversation_id,
+            message_id=payload.message_id,
+            customer=self.customer,
+            original=self.original,
+            proposed=proposed,
+            model=DEEPSEEK_MODEL,
+            source_names=list(self.sources),
+        )
+
+
+async def _load_turn(
     project_public_id: str,
     audit_public_id: str,
     payload: SimulationInput,
-    identity: Annotated[CurrentUser, Depends(get_current_user)],
-    session: AsyncSession = _tenant_session,
-) -> SimulationResult:
-    """Replay one flagged reply using the current sources and only earlier turns."""
+    identity: CurrentUser,
+    session: AsyncSession,
+) -> _Turn:
     stmt = (
         select(
             Project.id.label("project_id"),
@@ -191,6 +229,7 @@ async def simulate(
             Conversation.id.label("conversation_id"),
             Message.seq,
             Message.content.label("original"),
+            Message.content_anonymized.label("anonymized"),
         )
         .select_from(Project)
         .join(Audit, Audit.project_id == Project.id)
@@ -260,7 +299,7 @@ async def simulate(
     for row in rows:
         if row.role == "user":
             customer = row.content
-        if not row.content_anonymized:
+        if not (row.content_anonymized or "").strip():
             raise HTTPException(409, "El historial no está preparado para simular.")
         history.append({"role": row.role, "content": redact_cbus(row.content_anonymized)})
     if not customer or not customer.strip() or not turn.original.strip():
@@ -271,16 +310,65 @@ async def simulate(
 
     # Return the connection to the pool before waiting for the remote provider.
     await session.commit()
-    proposed = await simulate_reply(
-        key=key, instruction=payload.instruction, history=history, sources=sources
+    return _Turn(customer, turn.original, turn.anonymized, history, sources, key)
+
+
+@router.post("/projects/{project_public_id}/audits/{audit_public_id}/simulate")
+@limiter.limit("10/minute")
+async def simulate(
+    request: Request,
+    project_public_id: str,
+    audit_public_id: str,
+    payload: SimulationInput,
+    identity: Annotated[CurrentUser, Depends(get_current_user)],
+    session: AsyncSession = _tenant_session,
+) -> SimulationResult:
+    """Replay one flagged reply using the current sources and only earlier turns."""
+    turn = await _load_turn(project_public_id, audit_public_id, payload, identity, session)
+    return await turn.simulate(audit_public_id, payload)
+
+
+@router.post("/projects/{project_public_id}/audits/{audit_public_id}/validate-improvement")
+@limiter.limit("10/minute")
+async def validate_improvement(
+    request: Request,
+    project_public_id: str,
+    audit_public_id: str,
+    payload: ValidationInput,
+    identity: Annotated[CurrentUser, Depends(get_current_user)],
+    session: AsyncSession = _tenant_session,
+) -> ValidationResult:
+    """Compare one flagged reply with a simulation against the same current documents."""
+    turn = await _load_turn(project_public_id, audit_public_id, payload, identity, session)
+    if not turn.anonymized or not turn.anonymized.strip():
+        raise HTTPException(409, "La respuesta original no está preparada para validar.")
+    if len(turn.anonymized) > 4000:
+        raise HTTPException(409, "La respuesta supera el límite de 4000 caracteres para validar.")
+    if all(name.endswith(" (parcial)") for name in turn.sources):
+        raise HTTPException(409, "Necesitás al menos una fuente completa para validar.")
+    result = await turn.simulate(audit_public_id, payload)
+    before, after = await judge_replies(
+        key=turn.key,
+        history=turn.history,
+        sources=turn.sources,
+        criterion=payload.criterion,
+        original=turn.anonymized,
+        proposed=result.proposed,
     )
-    return SimulationResult(
-        audit_id=audit_public_id,
-        conversation_id=payload.conversation_id,
-        message_id=payload.message_id,
-        customer=customer,
-        original=turn.original,
-        proposed=proposed,
-        model=DEEPSEEK_MODEL,
-        source_names=list(sources),
+    # Identical replies cannot demonstrate an improvement or regression.
+    if before.verdict != after.verdict and any(
+        result.proposed.split() == text.split()
+        for text in (turn.original, redact_cbus(turn.anonymized))
+    ):
+        before = after = Assessment(
+            verdict="sin_evidencia",
+            reason="El evaluador dio resultados distintos a respuestas idénticas.",
+        )
+    canonical = json.dumps(turn.sources, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return ValidationResult(
+        **result.model_dump(),
+        criterion=payload.criterion,
+        before=before,
+        after=after,
+        source_version=hashlib.sha256(canonical.encode()).hexdigest(),
     )

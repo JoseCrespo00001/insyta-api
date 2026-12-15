@@ -229,3 +229,75 @@ def check_policy_sources(
             )
         checked.append(verdict)
     return checked, verified, missing
+
+
+def _current_product(catalog: dict, history: list[dict]) -> str | None:
+    # Never fall back to an earlier product after a change of size or topic.
+    query = next((turn["content"] for turn in reversed(history) if turn["role"] == "user"), "")
+    if not query or re.search(
+        r"\b(?:no|ni|nunca|sin|excepto|menos|descart\w*|rechaz\w*|cancel\w*)\b", query, re.I
+    ):
+        return None
+
+    # Longest at a given start first. Discard only fully contained matches
+    # ("Jean" in "Jean M"), keeping different standalone mentions ambiguous.
+    spans = sorted(
+        (match.start(), -match.end(), product)
+        for product in catalog
+        if product.strip()
+        for match in re.finditer(rf"(?<!\w){re.escape(product)}(?!\w)", query, re.I)
+    )
+    selected = None
+    left = right = -1
+    for start, negative_end, product in spans:
+        end = -negative_end
+        if end <= right and (start, end) != (left, right):
+            continue
+        if selected is not None and selected != product:
+            return None
+        selected = product
+        left, right = start, end
+    if selected is None:
+        return None
+    # A size outside the matched product must not validate a generic price.
+    remaining = re.sub(rf"(?<!\w){re.escape(selected)}(?!\w)", " ", query, flags=re.I)
+    if re.search(
+        r"\d|\b(?:x*[sml]|x+|tall[ea]s?|chic[oa]|median[oa]|grande|small|medium|large)\b",
+        remaining,
+        re.I,
+    ):
+        return None
+    return selected
+
+
+def verified_quote(
+    source: str | None, quote: str | None, documents: dict[str, str], history: list[dict]
+) -> bool:
+    """Require a whole sentence or a full JSON entry, never a clipped denial or price."""
+    if not source or source.endswith(" (parcial)") or not quote or len(quote) < 8:
+        return False
+    text = documents.get(source, "")
+    if quote not in text or "[NÚMERO OCULTO]" in quote:
+        return False
+    if source == "precios.json":
+        try:
+            catalog = json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(catalog, dict):
+            return False
+        product = _current_product(catalog, history)
+        if product is None:
+            return False
+        entry = json.dumps({product: catalog[product]}, ensure_ascii=False, separators=(",", ":"))
+        return quote == entry[1:-1]
+    if _normalize_rule(quote) in _policy_rules(text):
+        return True
+    if not source.endswith(".json") or not quote.startswith('"'):
+        return False
+    # Match a complete field including its value, even in a nested document.
+    try:
+        field = json.loads("{" + quote + "}")
+    except (ValueError, RecursionError):
+        return False
+    return len(field) == 1 and re.search(re.escape(quote) + r"(?=[,}])", text) is not None
