@@ -8,6 +8,9 @@ Fuente única del mapeo provider → columna cifrada y del descifrado. La usan:
 
 from __future__ import annotations
 
+import os
+
+from app.core.config import get_settings
 from app.models import Organization
 from app.services.secret_crypto import decrypt_secret
 
@@ -21,6 +24,19 @@ _PROVIDER_LABELS = {
     "anthropic": "Anthropic",
     "deepseek": "DeepSeek",
 }
+
+LOCAL_RULES = "reglas-local"
+LOCAL_SOURCE_ERROR = "Elegí un supervisor con precios.json, catalogo.json y proceso.json."
+
+
+def local_rules_enabled() -> bool:
+    return os.getenv("INSYTA_LOCAL_ONLY") == "1" and get_settings().environment == "development"
+
+
+def has_local_sources(data: dict | None) -> bool:
+    return isinstance(data, dict) and all(
+        isinstance(data.get(key), dict) and data[key] for key in ("precios", "catalogo", "proceso")
+    )
 
 
 def get_org_llm_key(org: Organization | None, provider: str) -> str | None:

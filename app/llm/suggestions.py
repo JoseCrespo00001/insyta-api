@@ -163,7 +163,7 @@ async def generate_suggestions(
     if objective:
         lines.append(f"OBJETIVO DE LA CAMPAÑA: {objective}")
     if company_context:
-        lines.append(f"EMPRESA: {company_context[:800]}")
+        lines.append(f"EMPRESA: {company_context[:4000]}")
     lines.append("\nPATRONES DE PROBLEMAS DETECTADOS:")
     for st in stats:
         lines.append(f"\n- issue_type={st['issue_type']} ({st['label']}), {st['count']} mensajes")

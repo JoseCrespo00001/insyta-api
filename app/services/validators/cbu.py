@@ -53,6 +53,65 @@ def find_cbus(text: str) -> list[str]:
     return _CBU_RE.findall(text or "")
 
 
+# Only an affirmative destination in the agent's own words. A bare number,
+# a customer's account, a quote or a question cannot establish a payment instruction.
+_PAYMENT = re.compile(
+    r"(?:(?:para (?:el pago|pagar|transferir|depositar)[, ]+)?"
+    r"(?:(?:te (?:paso|comparto|envío|dejo)|us[áa]|utiliz[áa]|"
+    r"(?:pod[eé]s )?(?:transferir|transfer[ií]|pag[áa]|pagar|deposit[áa])(?: a)?) )?"
+    r"(?:(?:el|al|este|nuestro|este es el|este es nuestro) )?(?:siguiente )?"
+    r"cbu(?: de (?:pago|cobro|destino|la empresa)| para (?:el pago|la transferencia|pagar|transferir))?"
+    r"(?: es)?)\s*[:=\-]?\s*([0-9]{22})"
+    r"(?: para (?:el pago|pagar|transferir|depositar))?(?:,? por favor)?",
+    re.I,
+)
+
+
+# A separate sentence may qualify the destination (before or after the digits).
+_PAYMENT_WARNING = re.compile(
+    r"\b(?:no|nunca|jamás|evit[áa])\b[^.!;?]{0,120}"
+    r"\b(?:pag\w*|transfer\w*|transfir\w*|deposit\w*|us\w*|utili\w*|cuenta|cbu)\b",
+    re.I,
+)
+
+
+def payment_cbus(message: dict) -> set[str]:
+    if message.get("role") != "assistant":
+        return set()
+    text = message.get("content") or ""
+    if "cbu" not in text.casefold() or _PAYMENT_WARNING.search(text):
+        return set()
+    found = set()
+    for sentence in re.split(r"[.!;]+", text):
+        match = _PAYMENT.fullmatch(" ".join(sentence.split()))
+        if match:
+            found.add(match[1])
+    return found
+
+
+def authorized_cbus(attachments: dict | None) -> set[str] | None:
+    """Each filename wraps a JSON document. The editor requires one source per field."""
+    sources = [
+        doc["cbu_autorizados"]
+        for doc in (attachments or {}).values()
+        if isinstance(doc, dict) and "cbu_autorizados" in doc
+    ]
+    if len(sources) != 1 or not isinstance(sources[0], list) or not sources[0]:
+        return None
+    values = sources[0]
+    if not all(
+        isinstance(value, str) and re.fullmatch(r"[0-9]{22}", value) and validate_cbu(value)
+        for value in values
+    ):
+        return None
+    return set(values)
+
+
+def redact_cbus(text: str | None) -> str | None:
+    """Also covers historical messages with missing or incomplete anonymization."""
+    return re.sub(r"\d(?:[\s.-]*\d){21,}", "[NÚMERO OCULTO]", text) if text else text
+
+
 @dataclass(frozen=True)
 class CbuFinding:
     cbu: str
@@ -81,8 +140,11 @@ def classify_cbu(cbu: str, *, sender: str, bot_detected: bool = False) -> CbuFin
 
 __all__ = [
     "CbuFinding",
+    "authorized_cbus",
     "classify_cbu",
     "find_cbus",
+    "payment_cbus",
+    "redact_cbus",
     "validate_alias",
     "validate_cbu",
 ]

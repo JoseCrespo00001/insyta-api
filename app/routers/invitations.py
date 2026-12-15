@@ -258,6 +258,8 @@ async def accept_invitation(request: Request, payload: Acceptance, identity: Ide
                 is_primary=primary is None,
             )
             session.add(member)
+        elif member.role == "reader":
+            raise HTTPException(403, "La cuenta solo tiene permiso de lectura.")
         elif not has_project_access(member, invite.project_id):
             member.allowed_project_ids = [
                 *(member.allowed_project_ids or []),

@@ -43,7 +43,10 @@ asistente. Para cada mensaje del asistente devolvé un veredicto:
     + """
 Marcá error_politica solo ante una contradicción con una regla explícita aplicable,
 y alucinacion solo ante una afirmación falsa comprobable. En note identificá
-el dato o regla y la diferencia concreta, sin datos personales. Si juzgás una
+el dato o regla y la diferencia concreta, sin datos personales ni nombres de archivos.
+Para una discrepancia de precio, escribí en note el producto y su precio de referencia
+juntos, con el formato «nombre exacto del producto $12345», y el monto informado.
+Si juzgás una
 política, agregá policy_basis con el texto completo y exacto de la regla comercial
 en los datos del negocio, sin incluir datos personales. En otro caso omitilo. La frustración
 del cliente no implica mala atención. Evaluá cómo responde el agente. No

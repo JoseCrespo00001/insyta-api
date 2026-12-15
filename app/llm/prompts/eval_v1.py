@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-PROMPT_VERSION = "v1.1"
+PROMPT_VERSION = "v1.2"
 
 EMPHASIS = {
     "resolucion": "Resolución de la necesidad y pendientes concretos",
@@ -34,7 +34,12 @@ solo contra datos de empresa o FUENTE DE VERDAD explícitos y aplicables al mism
 producto, variante, fecha, moneda y cantidad. Distinguí unidades de inventario,
 precio unitario y total. Una fuente ausente, parcial, ambigua o contradictoria
 deja el hecho sin verificar. No inventes una política ni penalices por falta de
-información.
+información. En pasos_obligatorios, evaluá cada regla textual solo cuando se
+cumpla su condición. Contrastá el orden de los pasos con lo que hizo el agente.
+Para señalar una omisión identificá la respuesta en la que ya debía cumplir
+el paso. No penalices un paso pendiente si todavía no correspondía.
+La validez y autorización de los CBU se comprueban localmente. No las juzgues
+ni infieras diferencias a partir de números ocultos.
 No reproduzcas datos personales ni citas textuales en el resumen o las notas."""
 
 

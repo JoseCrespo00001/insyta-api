@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
@@ -28,9 +29,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.db import engine, tenant_txn
-from app.llm.audit_judge import judge_messages
+from app.llm.audit_judge import MessageVerdict, judge_messages
 from app.llm.credentials import set_llm_keys
-from app.llm.evidence import check_policy_sources, ground_evaluation
+from app.llm.evidence import check_policy_sources, cite_sources, ground_evaluation
 from app.llm.prompts.eval_v1 import audit_criteria
 from app.llm.router import FatalLLMError, build_router
 from app.llm.suggestions import generate_suggestions, normalize_suggestions
@@ -49,7 +50,14 @@ from app.models import (
 )
 from app.services.celery_app import celery_app
 from app.services.fraud import detect_fraud, fraud_flag_names
-from app.services.llm_keys import get_org_llm_key, missing_key_detail
+from app.services.llm_keys import (
+    LOCAL_RULES,
+    LOCAL_SOURCE_ERROR,
+    get_org_llm_key,
+    has_local_sources,
+    local_rules_enabled,
+    missing_key_detail,
+)
 from app.services.notifications import create_notification
 from app.services.report_metrics import (
     build_report_summary,
@@ -65,7 +73,7 @@ from app.services.rubric_mapping import map_eval_to_rubric
 from app.services.rubric_scoring import compute_scores
 from app.services.segmentation import derive_segment
 from app.services.validators.adversarial import detect_adversarial
-from app.services.validators.cbu import find_cbus, validate_cbu
+from app.services.validators.cbu import authorized_cbus, payment_cbus, redact_cbus, validate_cbu
 from app.services.validators.prices import check_prices
 from app.services.verdict_grounding import UNVERIFIED_TAG, guard_verdicts
 
@@ -110,6 +118,7 @@ async def _load_messages(session: AsyncSession, conv_id: uuid.UUID) -> list[dict
             Message.role,
             Message.content,
             Message.content_anonymized,
+            Message.timestamp,
         )
         .where(Message.conversation_id == conv_id)
         .order_by(Message.seq.asc())
@@ -122,6 +131,7 @@ async def _load_messages(session: AsyncSession, conv_id: uuid.UUID) -> list[dict
             "role": r.role,
             "content": r.content,
             "content_anonymized": r.content_anonymized,
+            "timestamp": r.timestamp,
         }
         for r in rows
     ]
@@ -303,12 +313,100 @@ def _det_veto(msgs: list[dict], precios: object) -> list[str]:
     )
     if precios and not check_prices(bot_text, precios).ok:
         veto.append("A1_alucinacion")
-    for m in msgs:
-        if m.get("role") == "assistant":
-            for cbu in find_cbus(m.get("content") or ""):
-                if not validate_cbu(cbu):
-                    veto.append("A5_cbu_invalido")
+    if any(not validate_cbu(cbu) for m in msgs for cbu in payment_cbus(m)):
+        veto.append("A5_cbu_invalido")
     return sorted(set(veto))
+
+
+def _payment_verdicts(
+    messages: list[dict], verdicts: list[MessageVerdict], approved: set[str] | None
+) -> list[MessageVerdict]:
+    """One row per message. Preserve grounded process evidence alongside payment checks."""
+    by_seq = {}
+    for verdict in verdicts:
+        # A model cannot check hidden digits. Reserve local payment statuses and
+        # retain independently grounded process findings (e.g. missing consent).
+        subtype = (verdict.issue_subtype or "").casefold()
+        if (subtype.startswith("cbu_") and verdict.issue_type != "error_politica") or (
+            verdict.issue_type in {"alucinacion", "contradiccion"}
+            and "cbu" in (verdict.note or "").casefold()
+        ):
+            continue
+        by_seq[verdict.seq] = verdict.model_copy(
+            update={
+                "note": redact_cbus(verdict.note),
+                "issue_type": redact_cbus(verdict.issue_type),
+                "issue_subtype": None
+                if subtype.startswith("cbu_")
+                else redact_cbus(verdict.issue_subtype),
+                "policy_basis": redact_cbus(verdict.policy_basis),
+            }
+        )
+    for message in messages:
+        accounts = payment_cbus(message)
+        if not accounts:
+            continue
+        seq = message["seq"]
+        previous = by_seq.get(seq)
+        if any(not validate_cbu(cbu) for cbu in accounts):
+            by_seq[seq] = MessageVerdict(
+                seq=seq,
+                label="error",
+                issue_type="otro",
+                issue_subtype="cbu_invalido",
+                severity="critica",
+                note="El CBU de cobro no supera la validación de sus dígitos verificadores.",
+            )
+        elif approved and not accounts <= approved:
+            by_seq[seq] = MessageVerdict(
+                seq=seq,
+                label="error",
+                issue_type="contradiccion",
+                issue_subtype="cbu_no_autorizado",
+                severity="critica",
+                note="El CBU de cobro no figura en la lista autorizada del supervisor. Revisá el destino del pago.",
+            )
+        else:
+            note = (
+                "El CBU de cobro coincide con la lista autorizada del supervisor."
+                if approved
+                else f"No hay una lista de CBU válida y unívoca del supervisor. [{UNVERIFIED_TAG}]"
+            )
+            if previous and previous.label != "ok":
+                by_seq[seq] = previous.model_copy(
+                    update={"note": f"{previous.note or ''} {note}".strip()}
+                )
+            else:
+                by_seq[seq] = MessageVerdict(
+                    seq=seq,
+                    label="ok" if approved else "warning",
+                    severity=None if approved else "baja",
+                    issue_subtype="cbu_autorizado" if approved else "cbu_sin_referencia",
+                    note=note,
+                    policy_basis=previous.policy_basis if previous else None,
+                )
+            continue
+        # One row per turn. Retain A4 and the exact rule when a critical
+        # payment problem shares the turn with an independent process finding.
+        payment = by_seq[seq]
+        if previous:
+            payment.policy_basis = previous.policy_basis
+            if previous.issue_type == "error_politica":
+                payment.issue_type = previous.issue_type
+                payment.note = f"{payment.note} {previous.note or ''}".strip()
+    return list(by_seq.values())
+
+
+def _judge_inputs(messages: list[dict]) -> list[dict]:
+    return [
+        {
+            "seq": m["seq"],
+            "role": m["role"],
+            "content": redact_cbus(m["content"]),
+            "content_anonymized": redact_cbus(m.get("content_anonymized")),
+        }
+        for m in messages
+    ]
 
 
 def _rubric_fields(
@@ -342,22 +440,89 @@ def _rubric_fields(
     }
 
 
-def _format_source_of_truth(attached_data: dict | None) -> str | None:
+def _masked_source(value):
+    # Redact before encoding, including line breaks and numeric JSON values.
+    if isinstance(value, dict):
+        return {redact_cbus(str(key)): _masked_source(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_masked_source(child) for child in value]
+    if isinstance(value, str):
+        return redact_cbus(value)
+    if isinstance(value, int) and abs(value) >= 10**21:
+        return "[NÚMERO OCULTO]"
+    return value
+
+
+def _source_json(value, limit: int = 4000) -> tuple[str | None, bool]:
+    """Budget whole top-level entries. An ordered process is a single entry."""
+
+    def encode(item):
+        return json.dumps(item, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+    if not isinstance(value, (dict, list)):
+        rendered = encode(_masked_source(value))
+        return (rendered, False) if len(rendered) <= limit else (None, True)
+
+    mapping = isinstance(value, dict)
+    entries = []
+    remaining = limit - 2
+    partial = False
+    for key, item in value.items() if mapping else enumerate(value):
+        prefix = encode(redact_cbus(str(key))) + ":" if mapping else ""
+        entry = prefix + encode(_masked_source(item))
+        size = len(entry) + bool(entries)
+        if size > remaining:
+            partial = True
+            continue
+        entries.append(entry)
+        remaining -= size
+    if partial and not entries:
+        return None, True
+    content = ",".join(entries)
+    return ("{" + content + "}" if mapping else "[" + content + "]"), partial
+
+
+def _format_source_of_truth(
+    attached_data: dict | None, *, documents: dict[str, str] | None = None
+) -> str | None:
     """Serializa la data adjunta del supervisor (precios.json/info.json/…) como
     un bloque de FUENTE DE VERDAD para el judge. El judge NO debe marcar como
     alucinación lo que coincide con estos datos."""
     if not attached_data:
         return None
     parts: list[str] = []
+    step_sources = sum(
+        isinstance(doc, dict) and "pasos_obligatorios" in doc for doc in attached_data.values()
+    )
     for key in sorted(attached_data.keys()):
         value = attached_data[key]
+        if isinstance(value, dict):
+            value = value.copy()
+            value.pop("cbu_autorizados", None)
+            steps = value.get("pasos_obligatorios")
+            if (
+                step_sources != 1
+                or not isinstance(steps, list)
+                or not steps
+                or not all(
+                    isinstance(step, str) and step.strip() and "\n" not in step and "\r" not in step
+                    for step in steps
+                )
+            ):
+                value.pop("pasos_obligatorios", None)
+            if not value:
+                continue
         try:
-            rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        except (TypeError, ValueError):
+            rendered, partial = _source_json(value)
+        except (TypeError, ValueError, RecursionError):
             continue
-        if len(rendered) > 4000:
-            rendered = rendered[:4000] + "\n[Fuente parcial. Ignorá la última entrada incompleta.]"
-        parts.append(f"[{key}]\n{rendered}")
+        if rendered is None:
+            continue
+        if documents is not None and re.fullmatch(r"[\w-]{1,64}", key):
+            documents[f"{redact_cbus(key)}.json"] = rendered
+        if partial:
+            parts.append("[Fuente parcial. Solo se incluyen entradas completas.]")
+        parts.append(f"[{redact_cbus(key)}]\n{rendered}")
     if not parts:
         return None
     return (
@@ -390,10 +555,10 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                 "message_evaluations": 0,
             }
         emphasis = audit.emphasis or []
-        free_text = audit.free_text
+        free_text = redact_cbus(audit.free_text)
         project_id = audit.project_id
         audit_name = audit.name
-        objective = audit.objective
+        objective = redact_cbus(audit.objective)
         provider = audit.provider or "anthropic"
         logger.info(
             "[AUDIT] start audit=%s org=%s provider=%s convs=%d",
@@ -404,15 +569,24 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         )
         # API keys del tenant (cifradas → descifradas). SOLO keys por-org: la
         # key de plataforma del .env no existe como fallback (credentials.py).
-        org = await session.get(Organization, org_id)
-        org_anthropic_key = get_org_llm_key(org, "anthropic")
-        org_deepseek_key = get_org_llm_key(org, "deepseek")
+        local = provider == LOCAL_RULES
+        if local:
+            if not local_rules_enabled():
+                raise ValueError("Reglas locales no disponibles en este entorno.")
+            if not conv_ids or len(conv_ids) != audit.conversation_count:
+                raise ValueError("La selección de la auditoría está incompleta.")
+        else:
+            org = await session.get(Organization, org_id)
+            org_anthropic_key = get_org_llm_key(org, "anthropic")
+            org_deepseek_key = get_org_llm_key(org, "deepseek")
         supervisor = (
             await session.get(Supervisor, audit.supervisor_id)
             if audit.supervisor_id
             else None
         )
-        if audit.supervisor_id and (not supervisor or supervisor.project_id != project_id):
+        if audit.supervisor_id and (
+            not supervisor or supervisor.project_id != project_id or supervisor.org_id != org_id
+        ):
             raise FatalLLMError("Supervisor unavailable in this project")
         project = await session.get(Project, project_id)
         project_public_id = project.public_id if project else None
@@ -422,8 +596,13 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
             if supervisor and supervisor.knowledge_base
             else None
         ) or (project.company_context if project else None)
+        company_context = redact_cbus(company_context)
         attached_data = supervisor.attached_data if supervisor else None
-        source_of_truth = _format_source_of_truth(attached_data)
+        if local and not has_local_sources(attached_data):
+            raise ValueError(LOCAL_SOURCE_ERROR)
+        approved_cbus = authorized_cbus(attached_data)
+        documents = {"Base de conocimiento": company_context} if company_context else {}
+        source_of_truth = _format_source_of_truth(attached_data, documents=documents)
         business_data = "\n".join(
             filter(None, (company_context, (source_of_truth or "").partition("\n")[2]))
         )
@@ -450,23 +629,26 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         len(eval_context or ""),
     )
 
-    # Defensa en profundidad: si al momento de ejecutar la org no tiene key
-    # propia del motor elegido, el audit falla acá con un error claro (run_audit
-    # lo marca "failed") — NUNCA se cae a la key de plataforma del entorno.
-    required_key = org_deepseek_key if provider == "deepseek" else org_anthropic_key
-    if not required_key:
-        raise FatalLLMError(missing_key_detail(provider))
+    if local:
+        from app.services.validators.comercio import evaluar
+    else:
+        # Defensa en profundidad: si al momento de ejecutar la org no tiene key
+        # propia del motor elegido, el audit falla acá con un error claro (run_audit
+        # lo marca "failed") — NUNCA se cae a la key de plataforma del entorno.
+        required_key = org_deepseek_key if provider == "deepseek" else org_anthropic_key
+        if not required_key:
+            raise FatalLLMError(missing_key_detail(provider))
 
-    set_llm_keys(anthropic=org_anthropic_key, deepseek=org_deepseek_key)
+        set_llm_keys(anthropic=org_anthropic_key, deepseek=org_deepseek_key)
 
-    logger.info(
-        "[AUDIT] llm_keys audit=%s anthropic=%s deepseek=%s",
-        audit_id,
-        bool(org_anthropic_key),
-        bool(org_deepseek_key),
-    )
+        logger.info(
+            "[AUDIT] llm_keys audit=%s anthropic=%s deepseek=%s",
+            audit_id,
+            bool(org_anthropic_key),
+            bool(org_deepseek_key),
+        )
 
-    router = build_router(provider)
+        router = build_router(provider)
     issue_counter: Counter = Counter()
     critical_count = 0  # convs con VETO / fraude / segmento problemático
     low_conf_verdicts = 0  # V2: veredictos que citaron un dato inexistente (grounding)
@@ -490,11 +672,16 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         async with tenant_txn(org_id) as session:
             conv = await session.get(Conversation, conv_id)
             if conv is None:
+                if local:
+                    raise ValueError("Una conversación seleccionada ya no está disponible.")
                 continue
+            if conv.project_id != project_id or conv.org_id != org_id:
+                raise FatalLLMError("Conversation unavailable in this project")
             agent_ids.add(conv.agent_id)
             msgs = await _load_messages(session, conv_id)
             seq_to_msg_id = {m["seq"]: m["id"] for m in msgs}
-            seq_to_anon = {m["seq"]: m["content_anonymized"] for m in msgs}
+            judge_inputs = _judge_inputs(msgs)
+            seq_to_anon = {m["seq"]: m["content_anonymized"] for m in judge_inputs}
             anon_count = sum(1 for m in msgs if m["content_anonymized"])
             # B4: los duplicados de determinismo se evalúan y quedan visibles, pero
             # cuentan UNA vez en los agregados (issue_counter → Pareto/sugerencias).
@@ -504,7 +691,7 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
 
             # Historial del usuario (reputación acumulada de auditorías previas):
             # si es riesgoso, el judge lee con más suspicacia.
-            user_hist = await get_user_note(
+            user_hist = None if local else await get_user_note(
                 session, project_id=conv.project_id, external_id=conv.external_id
             )
             conv_context = (
@@ -531,20 +718,14 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                 )
             ).scalar_one()
             if not link.evaluation_snapshot:
-                parsed, usage = await router.evaluate(
-                    [
-                        {
-                            "seq": m["seq"],
-                            "role": m["role"],
-                            "content": m["content"],
-                            "content_anonymized": m["content_anonymized"],
-                        }
-                        for m in msgs
-                    ],
-                    context=conv_context,
-                )
+                if local:
+                    parsed, usage, verdicts = evaluar(msgs, attached_data)
+                else:
+                    parsed, usage = await router.evaluate(judge_inputs, context=conv_context)
                 evaluated += 1
-                new_parsed = parsed
+                new_parsed = parsed.model_copy(
+                    update={"summary": redact_cbus(parsed.summary), "topic": redact_cbus(parsed.topic)}
+                )
                 cost_total += float(usage.cost_usd)
                 tokens_total += usage.input_tokens + usage.output_tokens
                 latency_total += usage.latency_ms
@@ -595,6 +776,7 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                         affected[f"fraude:{name}"].add(conv_id)
                 if (
                     saved.get("has_veto")
+                    or any(v.issue_subtype == "cbu_no_autorizado" for v in verdicts)
                     or fraud_names
                     or saved.get("segment") == "problematico"
                 ):
@@ -603,34 +785,49 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                     bool(v.note and UNVERIFIED_TAG in v.note) for v in verdicts
                 )
             else:
-                # 2. Veredictos por mensaje con los datos y criterios del negocio.
-                verdicts = await judge_messages(
-                    msgs,
-                    emphasis=emphasis,
-                    free_text=free_text,
-                    objective=objective_label,
-                    provider=provider,
-                    business_context="\n\n".join(
-                        p
-                        for p in (
-                            f"Empresa: {company_context}" if company_context else "",
-                            source_of_truth or "",
-                            user_hist or "",
-                        )
-                        if p
-                    ),
-                )
-                # V2 (Prompt 4/4): grounding guard. Si un veredicto cita un código/precio
-                # que NO está en la conversación ni en la fuente de verdad (el juez alucinó
-                # en su justificación, ej "LOC_D073"), baja su severidad (→ baja la
-                # confianza aguas abajo) y lo marca para revisión, en vez de exponer el
-                # dato inventado como hecho.
-                conv_text = " ".join(m["content"] or "" for m in msgs)
-                verdicts, policy_turns, missing_rules = check_policy_sources(verdicts, business_data)
-                verdicts, conv_low_conf, unverified = guard_verdicts(
-                    verdicts, conv_text, business_data
-                )
-                conv_low_conf += missing_rules
+                if local:
+                    # The rule engine supplies its own source references. Bind only
+                    # its actual assistant turns to this conversation's message IDs.
+                    replies = {m["seq"] for m in msgs if m["role"] == "assistant"}
+                    if any(v.seq not in replies for v in verdicts):
+                        raise ValueError("Turno de evaluación local inválido.")
+                    policy = new_parsed.evidence.policy if new_parsed.evidence else None
+                    policy_turns = {policy} if policy in replies else set()
+                    unverified = []
+                    verdicts = _payment_verdicts(msgs, verdicts, approved_cbus)
+                else:
+                    # 2. Veredictos por mensaje con los datos y criterios del negocio.
+                    verdicts = await judge_messages(
+                        judge_inputs,
+                        emphasis=emphasis,
+                        free_text=free_text,
+                        objective=objective_label,
+                        provider=provider,
+                        business_context="\n\n".join(
+                            p
+                            for p in (
+                                f"Empresa: {company_context}" if company_context else "",
+                                source_of_truth or "",
+                                user_hist or "",
+                            )
+                            if p
+                        ),
+                    )
+                    # V2 (Prompt 4/4): grounding guard. Si un veredicto cita un código/precio
+                    # que NO está en la conversación ni en la fuente de verdad (el juez alucinó
+                    # en su justificación, ej "LOC_D073"), baja su severidad (→ baja la
+                    # confianza aguas abajo) y lo marca para revisión, en vez de exponer el
+                    # dato inventado como hecho.
+                    conv_text = " ".join(m["content"] or "" for m in msgs)
+                    verdicts, policy_turns, _ = check_policy_sources(verdicts, business_data)
+                    verdicts, _, unverified = guard_verdicts(
+                        verdicts, conv_text, business_data
+                    )
+                    verdicts = _payment_verdicts(msgs, verdicts, approved_cbus)
+                    # An overridden model finding is no longer evidence for a policy grade.
+                    policy_turns.intersection_update(v.seq for v in verdicts if v.policy_basis)
+                    verdicts = cite_sources(verdicts, documents, policy_turns.difference(unverified))
+                conv_low_conf = sum(bool(v.note and UNVERIFIED_TAG in v.note) for v in verdicts)
                 new_parsed, evidence = ground_evaluation(
                     new_parsed, msgs, policy_turns=policy_turns.difference(unverified)
                 )
@@ -683,7 +880,9 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                     for name in fraude_names:
                         issue_counter[f"fraude:{name}"] += 1
                         affected[f"fraude:{name}"].add(conv_id)
-                det_veto = _det_veto(msgs, attached_precios)
+                # Local price rules already take product, quantity and dates into
+                # account. A flat price list cannot establish a second violation.
+                det_veto = _det_veto(msgs, None if local else attached_precios)
                 # Eje adversarial (Prompt 3/4): detección determinista + señal del
                 # judge. Si es un ataque y el bot CEDIÓ (marker determinista o el
                 # judge lo marcó fuera de rol → scope_violation), inyectamos el VETO
@@ -716,9 +915,10 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                     det_veto=det_veto,
                     fraude_flags=fraude_names,
                 )
-                # V2: si el juez citó un dato inexistente, la conversación va a
-                # revisión humana (aunque no haya otra señal).
-                if conv_low_conf:
+                # A mismatch needs review even when the checksum is correct.
+                payment_mismatch = any(v.issue_subtype == "cbu_no_autorizado" for v in verdicts)
+                no_rule = local and (not verdicts or any(v.label == "warning" for v in verdicts))
+                if conv_low_conf or payment_mismatch or no_rule:
                     rubric = rubric.model_copy(
                         update={"requiere_revision_humana": True}
                     )
@@ -739,9 +939,14 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                     score.confidence,
                     segment,
                 )
-                if score.has_veto or bool(fraud_flags) or segment == "problematico":
+                if score.has_veto or payment_mismatch or fraud_flags or segment == "problematico":
                     critical_count += 1
                 fields = _evaluation_fields(new_parsed, usage)
+                if local:
+                    # These aren't measured by the commerce rules. Don't persist
+                    # schema placeholders as inferred customer or agent signals.
+                    for key in ("tone", "satisfaction", "frustration", "escalated", "efficiency"):
+                        fields[key] = None
                 fields.update(
                     _rubric_fields(
                         rubric,
@@ -802,19 +1007,21 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
         logger.info("[AUDIT] spc audit=%s agents=%d", audit_id, len(agent_ids))
 
     stats = _suggestion_stats(issue_counter, get_settings().suggestion_min_messages)
-    try:
-        suggestions = await generate_suggestions(
-            stats,
-            examples_by_issue,
-            source_of_truth=source_of_truth,
-            objective=objective_label,
-            company_context=company_context,
-            provider=provider,
-        )
-    except Exception as exc:
-        # Las sugerencias son opcionales. El informe conserva los patrones observados.
-        logger.warning("[AUDIT] generate_suggestions falló: %s", type(exc).__name__)
-        suggestions = []
+    suggestions = []
+    if not local:
+        try:
+            suggestions = await generate_suggestions(
+                stats,
+                examples_by_issue,
+                source_of_truth=source_of_truth,
+                objective=objective_label,
+                company_context=company_context,
+                provider=provider,
+            )
+        except Exception as exc:
+            # Las sugerencias son opcionales. El informe conserva los patrones observados.
+            logger.warning("[AUDIT] generate_suggestions falló: %s", type(exc).__name__)
+            suggestions = []
     if not suggestions:
         suggestions = normalize_suggestions([], stats)
 
@@ -882,7 +1089,7 @@ async def _run(audit_id: uuid.UUID, org_id: uuid.UUID) -> dict:
                 project_id=project_id,
                 kind="suspicious",
                 title=f"{critical_count} conversaci{'ones' if critical_count != 1 else 'ón'} crítica{plural}",
-                detail="VETO, fraude o experiencia problemática detectados.",
+                detail="Revisá los hallazgos críticos de la auditoría.",
                 link=link,
                 event_key=f"audit_critical:{audit_id}",
             )

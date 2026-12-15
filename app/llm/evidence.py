@@ -176,6 +176,37 @@ def _policy_rules(sources: str) -> set[str]:
     return rules
 
 
+def cite_sources(
+    verdicts: list[MessageVerdict], documents: dict[str, str], verified_turns: set[int]
+) -> list[MessageVerdict]:
+    """Only cite complete rules or explicit product/price pairs seen by the judge."""
+    rules = {name: _policy_rules(text) for name, text in documents.items()}
+    catalog = json.loads(documents.get("precios.json", "{}"))
+    prices = catalog if isinstance(catalog, dict) else {}
+    cited = []
+    for v in verdicts:
+        note = v.note or ""
+        if UNVERIFIED_TAG in note:
+            cited.append(v)
+            continue
+        rule = _normalize_rule(v.policy_basis or "")
+        names = [
+            name for name, entries in rules.items() if v.seq in verified_turns and rule in entries
+        ]
+        if "precios.json" not in names and any(
+            type(price) is int
+            and product.strip()
+            and re.search(rf"(?<!\w){re.escape(product)}\s+\${price}(?!\w|[.,]\d)", note, re.I)
+            for product, price in prices.items()
+        ):
+            names.append("precios.json")
+        if names:
+            note = f"{note} [Fuente: {', '.join(names)}]".strip()
+            v = v.model_copy(update={"note": note})
+        cited.append(v)
+    return cited
+
+
 def check_policy_sources(
     verdicts: list[MessageVerdict], sources: str
 ) -> tuple[list[MessageVerdict], set[int], int]:

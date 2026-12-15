@@ -11,6 +11,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CurrentUser, get_current_user
+from app.core.config import get_settings
 from app.core.db import get_db_with_tenant_context
 from app.models import Audit, ReviewBoard, ReviewCard, User
 from app.routers import audits, supervisors
@@ -24,6 +25,7 @@ def api(monkeypatch):
     project, org = uuid4(), uuid4()
     actor = CurrentUser("auth-admin", "", org, [], {})
     db = AsyncMock(spec=AsyncSession)
+    db.sources = {}
     db.scalars.return_value = [
         User(
             public_id=uid,
@@ -37,6 +39,7 @@ def api(monkeypatch):
             ("admin", "Admin", "admin", False),
             ("one", "Ana", "editor", True),
             ("two", None, "viewer", True),
+            ("read", "Leo", "reader", True),
             ("other", "Other", "viewer", False),
         )
     ]
@@ -48,6 +51,14 @@ def api(monkeypatch):
         result = Mock()
         if "FROM projects" in sql:
             result.one_or_none.return_value = SimpleNamespace(id=project, org_id=org)
+        elif "FROM supervisors" in sql:
+            result.scalar_one_or_none.return_value = SimpleNamespace(
+                id=uuid4(),
+                attached_data=db.sources,
+                default_objective=None,
+                default_emphasis=[],
+                default_free_text="",
+            )
         elif "FROM conversations" in sql:
             assert "conversations.org_id =" in sql and "conversations.project_id =" in sql
             result.all.return_value = rows
@@ -85,6 +96,7 @@ def test_project_reviewers_use_public_ids_and_project_access(api):
     assert client.get(BASE + "/reviewers").json() == {
         "currentUserId": "admin",
         "canDistribute": True,
+        "readers": [{"id": "read", "name": "Leo"}],
         "members": [
             {"id": "admin", "name": "Admin"},
             {"id": "one", "name": "Ana"},
@@ -95,6 +107,44 @@ def test_project_reviewers_use_public_ids_and_project_access(api):
     db.scalars.return_value[0].role = "viewer"
     assert client.get(BASE + "/reviewers").status_code == 404
     db.add.assert_not_called()
+
+
+def test_reader_can_see_team_but_cannot_be_assigned(api):
+    client, db, _ = api
+    actor = db.scalars.return_value[0]
+    actor.role = "reader"
+    actor.allowed_project_ids = db.scalars.return_value[1].allowed_project_ids
+    roster = client.get(BASE + "/reviewers").json()
+    assert not roster["canDistribute"]
+    assert roster["currentUserId"] == actor.public_id
+    assert [u["id"] for u in roster["members"]] == ["one", "two"]
+    assert [u["id"] for u in roster["readers"]] == ["admin", "read"]
+
+
+def test_local_rules_require_development_and_all_three_sources(api, monkeypatch):
+    client, db, events = api
+    monkeypatch.setattr(audits, "get_org_llm_key", lambda *_: pytest.fail("unexpected key lookup"))
+    payload = {**PAYLOAD, "provider": "reglas-local"}
+    path = BASE + "/audits"
+    monkeypatch.setenv("INSYTA_LOCAL_ONLY", "1")
+    monkeypatch.setattr(get_settings(), "environment", "production")
+    assert client.post(path, json=payload).status_code == 403
+    monkeypatch.setattr(get_settings(), "environment", "development")
+    monkeypatch.delenv("INSYTA_LOCAL_ONLY")
+    assert client.post(path, json=payload).status_code == 403
+    monkeypatch.setenv("INSYTA_LOCAL_ONLY", "1")
+    assert client.post(path, json=payload).status_code == 422
+    payload["supervisorId"] = "sup_local"
+    db.sources = {"precios": {"saco": 1}, "proceso": {"version": 1}}
+    assert client.post(path, json=payload).status_code == 422
+    db.sources["catalogo"] = {"productos": [{"nombre": "saco"}]}
+    invalid = {**payload, "conversationIds": ["a", "b", "c", "missing"]}
+    assert client.post(path, json=invalid).status_code == 422
+    assert not events
+    assert client.post(path, json=payload).status_code == 202
+    assert events == ["commit", "queue"]
+    assert db.add.call_args_list[0].args[0].provider == "reglas-local"
+    db.get.assert_not_awaited()
 
 
 def test_distribution_commits_once_before_dispatch_and_each_run_owns_its_cards(api):
@@ -114,7 +164,9 @@ def test_distribution_commits_once_before_dispatch_and_each_run_owns_its_cards(a
     assert cards[0].link_id == db.add_all.call_args_list[0].args[0][1].id
 
 
-@pytest.mark.parametrize("reviewers", [["one", "one"], ["other"], ["missing"], ["auth-one"]])
+@pytest.mark.parametrize(
+    "reviewers", [["one", "one"], ["other"], ["missing"], ["auth-one"], ["one", "read"]]
+)
 def test_invalid_team_never_commits_or_dispatches(api, reviewers):
     client, _, events = api
     result = client.post(BASE + "/audits", json={**PAYLOAD, "reviewerIds": reviewers})

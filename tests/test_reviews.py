@@ -1,5 +1,6 @@
 """RF-05, RF-07 and RNF-03. Exercise the HTTP boundary without a database or provider."""
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -8,10 +9,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.dialects import postgresql
 
+from app.core import db as database
 from app.core.auth import CurrentUser, get_current_user
-from app.core.db import get_db_with_tenant_context
 from app.models import Audit, ReviewBoard, ReviewCard, ReviewEntry, User
 from app.routers.reviews import router
+from app.routers.settings import router as settings_router
 
 URL = "/api/v1/audits/aud_demo/reviews"
 TEAM = {"version": 0, "reviewerIds": ["bruno", "carla"]}
@@ -36,6 +38,7 @@ class _Session:
                 ("ana", "owner", False),
                 ("bruno", "editor", True),
                 ("carla", "viewer", True),
+                ("leo", "reader", True),
                 ("extra", "viewer", False),
                 ("admin", "admin", False),
             ]
@@ -45,12 +48,19 @@ class _Session:
         self.entries = []
         self.cards = {}
         self.locks = []
+        self.info = {}
+
+    @asynccontextmanager
+    async def begin(self):
+        yield self
 
     def identity(self):
         return CurrentUser(self.actor, "", self.audit.org_id, [], {})
 
     async def scalar(self, stmt):
         sql = str(stmt.compile(dialect=postgresql.dialect()))
+        if stmt.column_descriptions[0]["entity"] is User:
+            return next((user for user in self.users if user.public_id == self.actor), None)
         if stmt.column_descriptions[0]["entity"] is ReviewBoard:
             return self.board
         assert "audits.org_id =" in sql and "projects.org_id =" in sql
@@ -65,8 +75,10 @@ class _Session:
         assert "audit_conversations.audit_id =" in sql
         return self.entries
 
-    async def execute(self, stmt):
+    async def execute(self, stmt, params=None):
         sql = str(stmt.compile(dialect=postgresql.dialect()))
+        if "set_config" in sql:
+            return
         assert "audit_conversations.audit_id =" in sql
         assert "ORDER BY conversations.public_id" in sql
         return [(link, f"conv_{i}", self.cards.get(link)) for i, link in enumerate(self.links)]
@@ -89,14 +101,37 @@ class _Session:
 
 
 @pytest.fixture
-def api():
+def api(monkeypatch):
     db = _Session()
     app = FastAPI()
     app.include_router(router)
-    app.dependency_overrides[get_db_with_tenant_context] = lambda: db
+    app.include_router(settings_router)
+    app.dependency_overrides[database.get_db_with_tenant_context] = lambda: db
+    monkeypatch.setattr(database, "async_session_factory", db.begin)
     app.dependency_overrides[get_current_user] = db.identity
     with TestClient(app) as client:
         yield client, db
+
+
+def test_reader_can_only_inspect_the_board_and_is_not_assignable(api):
+    client, db = api
+    del client.app.dependency_overrides[database.get_db_with_tenant_context]
+    invalid = {"version": 0, "reviewerIds": ["bruno", "leo"]}
+    assert client.post(URL + "/distribute", json=invalid).status_code == 422
+    board = client.post(URL + "/distribute", json=TEAM).json()
+    path = f"{URL}/{board['cards'][0]['id']}"
+    recovery = {"version": 1, "assigneeId": "leo", "reason": "Licencia"}
+    assert client.patch(path, json=recovery).status_code == 422
+    db.actor = "leo"
+    current = client.get(URL).json()
+    assert current["currentUserId"] == "leo" and not current["canDistribute"]
+    assert "leo" not in {m["id"] for m in current["members"]}
+    assert current["cards"] == board["cards"]
+    assert client.get("/api/v1/settings/llm-keys").status_code == 403
+    assert client.post(URL + "/distribute", json=TEAM).status_code == 403
+    assert client.patch(path, json={"version": 1, "stage": "doing"}).status_code == 403
+    assert client.post(path + "/notes", json={"version": 1, "text": "Nota"}).status_code == 403
+    assert client.get(URL).json() == current
 
 
 def test_distribution_is_stable_idempotent_and_versioned(api):

@@ -14,12 +14,22 @@ import pytest
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.llm.suggestions import normalize_suggestions
+from app.llm.suggestions import generate_suggestions, normalize_suggestions
 from app.models import Audit
 from app.routers.audits import _report_suggestions
 from app.routers.improvements import _improvements_payload
 from app.services.reputation import client_pseudonym
 from app.workers.audit import _persist_improvements, _suggestion_stats
+
+
+@pytest.mark.asyncio
+async def test_suggestions_include_rules_beyond_the_manual_intro(monkeypatch):
+    complete = AsyncMock(return_value='{"suggestions":[]}')
+    monkeypatch.setattr("app.llm.suggestions._complete", complete)
+    manual = "Prueba. " * 250 + "Derivar devoluciones a posventa."
+    stats = _suggestion_stats(Counter({"error_politica": 3}), 3)
+    await generate_suggestions(stats, {}, company_context=manual)
+    assert manual in complete.await_args.args[1]
 
 
 def test_suggestion_stats_threshold_excludes_otro_includes_fraude():

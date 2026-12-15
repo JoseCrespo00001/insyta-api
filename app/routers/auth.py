@@ -71,11 +71,12 @@ async def bootstrap(
             ).scalar_one_or_none()
             if existing is not None:
                 # Fill missing names only for this subject, including older invitations.
-                if identity.full_name:
+                if identity.full_name and existing.role != "reader":
                     await session.execute(
                         update(User)
                         .where(
                             User.supabase_user_id == identity.user_id,
+                            User.role != "reader",
                             func.nullif(func.btrim(User.full_name), "").is_(None),
                         )
                         .values(full_name=identity.full_name)

@@ -35,10 +35,17 @@ from app.models import (
     Project,
     Supervisor,
 )
-from app.routers.reviews import Reviewers, distribute_new_audit, project_reviewers
+from app.routers.reviews import ProjectReviewers, distribute_new_audit, project_reviewers
 from app.routers.supervisors import AuditSettingsInput
 from app.services.celery_app import celery_app
-from app.services.llm_keys import get_org_llm_key, missing_key_detail
+from app.services.llm_keys import (
+    LOCAL_RULES,
+    LOCAL_SOURCE_ERROR,
+    get_org_llm_key,
+    has_local_sources,
+    local_rules_enabled,
+    missing_key_detail,
+)
 from app.services.report_format import eval_to_camel
 from app.services.report_metrics import (
     average_score,
@@ -100,7 +107,7 @@ class _Camel(BaseModel):
 class AuditPayload(AuditSettingsInput):
     name: str | None = None
     objective: str | None = None  # leads | ventas | awareness | soporte | agendar
-    provider: str | None = None  # anthropic | deepseek
+    provider: str | None = None  # anthropic | deepseek | reglas-local (local development)
     supervisor_id: str | None = None
     conversation_ids: list[str] = Field(default_factory=list)
     reviewer_ids: list[str] | None = None
@@ -142,7 +149,7 @@ async def list_project_reviewers(
     project_public_id: str,
     identity: Annotated[CurrentUser, Depends(get_current_user)],
     session: AsyncSession = _tenant_session,
-) -> Reviewers:
+) -> ProjectReviewers:
     project_id, org_id = await _resolve_project(session, project_public_id)
     return await project_reviewers(session, identity, project_id, org_id)
 
@@ -166,8 +173,10 @@ async def create_audit(
     # Guard 402 (fail-fast, ANTES de encolar): sin API key propia del motor
     # elegido no se corre nada — la key de plataforma del .env NUNCA se usa
     # para tenants (ver app/llm/credentials.py, sin fallback).
-    org = await session.get(Organization, org_id)
-    if not get_org_llm_key(org, provider):
+    if provider == LOCAL_RULES:
+        if not local_rules_enabled():
+            raise HTTPException(403, "Reglas locales no disponibles en este entorno.")
+    elif not get_org_llm_key(await session.get(Organization, org_id), provider):
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail=missing_key_detail(provider),
@@ -186,6 +195,11 @@ async def create_audit(
         if supervisor is None:
             raise HTTPException(status_code=404, detail="Supervisor not found")
 
+    if provider == LOCAL_RULES and not has_local_sources(
+        supervisor.attached_data if supervisor else None
+    ):
+        raise HTTPException(422, LOCAL_SOURCE_ERROR)
+
     # Defaults heredados del supervisor cuando el payload no los trae.
     objective = payload.objective or (supervisor.default_objective if supervisor else None)
     emphasis = payload.emphasis or ((supervisor.default_emphasis or []) if supervisor else [])
@@ -202,6 +216,8 @@ async def create_audit(
         )
     ).all()
     conv_ids = [r.id for r in conv_rows]
+    if provider == LOCAL_RULES and len(conv_ids) != len(payload.conversation_ids):
+        raise HTTPException(422, "Revisá la selección. Faltan conversaciones o hay duplicados.")
     if not conv_ids:
         raise HTTPException(status_code=400, detail="No valid conversations selected for audit")
 
@@ -286,6 +302,7 @@ async def list_audits(
             {
                 "id": audit.public_id,
                 "name": audit.name,
+                "provider": audit.provider,
                 "objective": audit.objective,
                 "conversationCount": audit.conversation_count,
                 "evaluatedCount": audit.evaluated_count,
@@ -581,6 +598,7 @@ async def get_audit(
     return {
         "id": audit.public_id,
         "name": audit.name,
+        "provider": audit.provider,
         "objective": audit.objective,
         "conversationCount": audit.conversation_count,
         "evaluatedCount": audit.evaluated_count,

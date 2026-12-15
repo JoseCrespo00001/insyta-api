@@ -82,6 +82,8 @@ def test_only_current_assignee_with_access_can_move():
     assert _global_review(current, "assigned").can_move
     assert _global_review(current, "assigned").assignee_name == "Ana"
     assert not _global_review(current, "other").can_move
+    current.role = "reader"
+    assert not _global_review(current, "assigned").can_move
     removed = _global_review(row(allowed_project_ids=[]), "assigned")
     assert removed.assignee_name is None
     assert not removed.can_move

@@ -334,7 +334,7 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     __table_args__ = (
         CheckConstraint(
-            "role IN ('owner','admin','editor','member','viewer')",
+            "role IN ('owner','admin','editor','member','viewer','reader')",
             name="user_role_enum",
         ),
         Index("ix_users_org_id", "org_id"),

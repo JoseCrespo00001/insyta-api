@@ -69,6 +69,10 @@ class Reviewers(_Camel):
     members: list[Member]
 
 
+class ProjectReviewers(Reviewers):
+    readers: list[Member]
+
+
 class Board(Reviewers):
     version: int
     reviewer_ids: list[str]
@@ -108,17 +112,19 @@ def _name(user: User) -> str:
 
 async def _project_members(
     session: AsyncSession, identity: CurrentUser, project_id: UUID, org_id: UUID
-) -> tuple[User, dict[str, User]]:
+) -> tuple[User, dict[str, User], list[User]]:
     if identity.org_id != org_id:
         raise HTTPException(404, "Proyecto no encontrado.")
     users = await session.scalars(
         select(User).where(User.org_id == org_id).order_by(User.full_name, User.public_id)
     )
-    members = {u.public_id: u for u in users if has_project_access(u, project_id)}
-    actor = next((u for u in members.values() if u.supabase_user_id == identity.user_id), None)
+    authorized = [u for u in users if has_project_access(u, project_id)]
+    actor = next((u for u in authorized if u.supabase_user_id == identity.user_id), None)
     if actor is None:
         raise HTTPException(404, "Proyecto no encontrado.")
-    return actor, members
+    members = {u.public_id: u for u in authorized if u.role != "reader"}
+    readers = [u for u in authorized if u.role == "reader"]
+    return actor, members, readers
 
 
 def _can_distribute(actor: User) -> bool:
@@ -135,8 +141,12 @@ def _reviewers(actor: User, members: dict[str, User]) -> Reviewers:
 
 async def project_reviewers(
     session: AsyncSession, identity: CurrentUser, project_id: UUID, org_id: UUID
-) -> Reviewers:
-    return _reviewers(*await _project_members(session, identity, project_id, org_id))
+) -> ProjectReviewers:
+    actor, members, readers = await _project_members(session, identity, project_id, org_id)
+    return ProjectReviewers(
+        **_reviewers(actor, members).model_dump(),
+        readers=[Member(id=u.public_id, name=_name(u)) for u in readers],
+    )
 
 
 def _check_version(actual: int, expected: int) -> None:
@@ -314,7 +324,7 @@ async def _load(
     )
     if audit is None:
         raise HTTPException(404, "Auditoría no encontrada.")
-    actor, members = await _project_members(session, identity, audit.project_id, audit.org_id)
+    actor, members, _ = await _project_members(session, identity, audit.project_id, audit.org_id)
 
     scope = {"org_id": audit.org_id, "project_id": audit.project_id}
     board = await session.scalar(select(ReviewBoard).filter_by(audit_id=audit.id, **scope))

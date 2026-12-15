@@ -123,14 +123,12 @@ async def get_db_with_tenant_context(
             )
             if member is None:
                 raise HTTPException(status_code=403, detail="Organization membership required")
-            # Reviewers can only mutate their own cards through the Kanban's
-            # versioned endpoints. Those endpoints revalidate card ownership.
-            if member.role == "viewer":
-                route = request.scope.get("route")
-                review_write = getattr(route, "name", None) in {"change_review", "add_note"}
-                if request.method not in {"GET", "HEAD"} and not review_write:
-                    raise HTTPException(403, detail="Permiso de revisión insuficiente.")
-                if getattr(route, "name", None) == "list_llm_keys":
+            if member.role in {"viewer", "reader"}:
+                route = getattr(request.scope.get("route"), "name", None)
+                # Only reviewers can annotate or change their own cards. The
+                # versioned Kanban endpoints revalidate card ownership.
+                review_write = member.role == "viewer" and route in {"change_review", "add_note"}
+                if route == "list_llm_keys" or (request.method != "GET" and not review_write):
                     raise HTTPException(403, detail="Permiso de revisión insuficiente.")
             session.info["member_role"] = member.role
             session.info["member_id"] = member.id

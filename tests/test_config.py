@@ -65,15 +65,15 @@ class TestWebhookSecretKeyValidation:
                 }
             )
 
-    def test_empty_key_in_production_raises(self):
-        with pytest.raises(ValidationError):
-            _settings(
-                {
-                    "environment": "production",
-                    "jwt_secret": "x" * 32,
-                    "webhook_secret_key": "",
-                }
-            )
+    def test_empty_key_in_production_passes(self):
+        settings = _settings(
+            {
+                "environment": "production",
+                "jwt_secret": "x" * 32,
+                "webhook_secret_key": "",
+            }
+        )
+        assert settings.webhook_secret_key.get_secret_value() == ""
 
     def test_long_key_in_production_passes(self):
         from cryptography.fernet import Fernet

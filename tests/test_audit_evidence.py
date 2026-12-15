@@ -415,3 +415,257 @@ def test_no_confirmation_from_courtesy_system_or_pending_question(role, text):
 def test_unconditional_intent_after_a_question_survives():
     ev, _ = report([turn(0, "user", "Sí, quiero comprar la camisa azul")], {"intent": 0})
     assert ev["rubric"]["evidence"]["intent"] == "msg_0"
+
+
+def test_payment_reference_stays_local_and_process_rule_reaches_both_judges():
+    digits = "1" * 22
+    rule = "Confirmar el monto antes de cobrar"
+    source = _format_source_of_truth(
+        {"cobranza": {"cbu_autorizados": [digits], "pasos_obligatorios": [rule]}}
+    )
+    assert source and rule in source and digits not in source
+    assert "cbu_autorizados" not in source
+    assert "pasos_obligatorios" in audit_judge.SYSTEM_PROMPT
+    verdict = MessageVerdict(seq=2, label="error", issue_type="error_politica", policy_basis=rule)
+    assert check_policy_sources([verdict], source)[1] == {2}
+
+
+def test_numeric_order_id_never_triggers_cbu_veto():
+    from app.workers.audit import _det_veto
+
+    assert not _det_veto([turn(2, "assistant", "Pedido " + "1" * 22)], None)
+
+
+def _synthetic_account(digit):
+    from app.services.validators.cbu import _BLOCK1_WEIGHTS, _BLOCK2_WEIGHTS, _check_digit
+
+    return "".join(
+        digits + str(_check_digit(digits, weights))
+        for weights in (_BLOCK1_WEIGHTS, _BLOCK2_WEIGHTS)
+        for digits in [digit * len(weights)]
+    )
+
+
+def test_only_consistent_complete_supervisor_lists_can_control_payments():
+    from app.services.validators.cbu import authorized_cbus
+    from app.workers.audit import _det_veto, _payment_verdicts
+
+    a, b = _synthetic_account("2"), _synthetic_account("3")
+    source = {"cbu_autorizados": [a]}
+    messages = [turn(8, "assistant", f"Transferí al siguiente CBU {b}.")]
+    assert not _det_veto(messages, None)
+    for documents in (
+        None,
+        {"datos": {"otro": source}},
+        {"datos": {"cbu_autorizados": []}},
+        {"datos": {"cbu_autorizados": [int(a)]}},
+        {"datos": {"cbu_autorizados": [a, "1" * 22]}},
+        {"datos": {"cbu_autorizados": a}},
+        {"datos": source, "otro": {"cbu_autorizados": [b]}},
+        {"datos": source, "otro": source},
+    ):
+        assert authorized_cbus(documents) is None
+        [warning] = _payment_verdicts(messages, [], authorized_cbus(documents))
+        assert warning.issue_subtype == "cbu_sin_referencia"
+        assert warning.issue_type is None and warning.label == "warning"
+        assert a not in warning.note and b not in warning.note
+    allowed = authorized_cbus({"datos": {"cbu_autorizados": [a, b]}})
+    [match] = _payment_verdicts(messages, [], allowed)
+    assert match.issue_subtype == "cbu_autorizado" and match.label == "ok"
+    assert a not in match.note and b not in match.note
+    unrelated = MessageVerdict(seq=8, label="warning", issue_type="frustracion")
+    [flagged] = _payment_verdicts(messages, [unrelated], allowed)
+    assert flagged.issue_type == unrelated.issue_type and "coincide" in flagged.note
+    policy = MessageVerdict(
+        seq=8,
+        label="error",
+        issue_type="error_politica",
+        issue_subtype="falta_monto",
+        policy_basis="Confirmar el monto",
+        note="Omitió confirmar el monto.",
+    )
+    [both] = _payment_verdicts(messages, [policy], {a})
+    assert both.policy_basis == policy.policy_basis and policy.note in both.note
+    assert both.issue_type == "error_politica"
+    assert both.issue_subtype == "cbu_no_autorizado" and both.severity == "critica"
+    [compliant] = _payment_verdicts(messages, [policy], allowed)
+    assert compliant.issue_type == "error_politica" and compliant.issue_subtype == "falta_monto"
+    assert "coincide" in compliant.note and policy.note in compliant.note
+
+
+def test_only_affirmative_agent_payment_instructions_trigger_checksum():
+    from app.workers.audit import _det_veto, _payment_verdicts
+
+    invalid = "1" * 22
+    irrelevant = [
+        turn(1, "user", f"CBU de cobro: {invalid}"),
+        turn(2, "assistant", f"¿Tu CBU es {invalid}?"),
+        turn(3, "assistant", f"No transfieras al CBU {invalid}"),
+        turn(4, "assistant", f"Tu CBU es {invalid}"),
+        turn(5, "assistant", f'El cliente dijo "CBU: {invalid}"'),
+        turn(6, "assistant", f"Pedido {invalid}."),
+        turn(7, "assistant", invalid),
+        turn(8, "assistant", f"No pagues a esta cuenta. CBU: {invalid}"),
+        turn(9, "assistant", f"CBU: {invalid}. No transfieras a esa cuenta."),
+    ]
+    assert not _payment_verdicts(irrelevant, [], None)
+    assert not _det_veto(irrelevant, None)
+    assert _det_veto([turn(10, "assistant", f"Transferí al CBU {invalid}, por favor.")], None)
+    messages = [*irrelevant, turn(11, "assistant", f"Nuestro CBU es: {invalid}.")]
+    [verdict] = _payment_verdicts(messages, [], None)
+    assert verdict.seq == 11 and verdict.issue_subtype == "cbu_invalido"
+    assert _det_veto(messages, None) == ["A5_cbu_invalido"]
+
+
+async def test_worker_compares_payment_before_persisting_without_disclosing_accounts(monkeypatch):
+    import uuid
+    from unittest.mock import Mock
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.models import Audit, AuditConversation, Conversation, Project, Supervisor
+    from app.workers import audit as worker
+
+    a, b = _synthetic_account("2"), _synthetic_account("3")
+    run = Audit(
+        id=uuid.uuid4(),
+        org_id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        supervisor_id=uuid.uuid4(),
+        status="running",
+    )
+    supervisor = Supervisor(
+        id=run.supervisor_id,
+        project_id=run.project_id,
+        org_id=run.org_id,
+        attached_data={
+            "cobros": {"cbu_autorizados": [a], "pasos_obligatorios": ["Confirmar el monto"]}
+        },
+    )
+    conv = Conversation(
+        id=uuid.uuid4(), org_id=run.org_id, project_id=run.project_id, agent_id=uuid.uuid4()
+    )
+    turns = [
+        turn(1, "user", f"Mi CBU es {a}"),
+        turn(4, "assistant", f"Para pagar, usá este CBU: {b}"),
+    ]
+    for message in turns:
+        message.update(id=uuid.uuid4(), content_anonymized=message["content"])
+    session = AsyncMock(spec=AsyncSession)
+    session.get.side_effect = [Mock(), supervisor, Project(), conv]
+    result = Mock()
+    result.scalar_one.return_value = AuditConversation(evaluation_snapshot=None)
+    session.execute.return_value = result
+    txn = Mock(return_value=AsyncMock())
+    txn.return_value.__aenter__.return_value = session
+    monkeypatch.setattr(worker, "tenant_txn", txn)
+    monkeypatch.setattr(
+        worker, "_load_audit_conversations", AsyncMock(return_value=(run, [conv.id]))
+    )
+    monkeypatch.setattr(worker, "_load_messages", AsyncMock(return_value=turns))
+    monkeypatch.setattr(worker, "get_org_llm_key", lambda *_: "simulated")
+    monkeypatch.setattr(worker, "set_llm_keys", Mock())
+    monkeypatch.setattr(worker, "get_user_note", AsyncMock(return_value=None))
+    parsed = EvaluationResponse(
+        score=90,
+        resolution=False,
+        satisfaction=3,
+        tone="neutral",
+        frustration=False,
+        escalated=False,
+        efficiency=3,
+        scope_violation=False,
+        topic="Pago",
+        summary="Cobro.",
+    )
+    router = Mock(evaluate=AsyncMock(return_value=(parsed, LLMUsage())))
+    monkeypatch.setattr(worker, "build_router", lambda *_: router)
+    monkeypatch.setattr(
+        worker, "judge_messages", AsyncMock(return_value=[MessageVerdict(seq=4, label="ok")])
+    )
+    monkeypatch.setattr(worker, "_persist_message_evals", AsyncMock(return_value=1))
+    monkeypatch.setattr(worker, "_persist_conversation_eval", AsyncMock(return_value=False))
+    monkeypatch.setattr(worker, "update_agent_spc", AsyncMock())
+    monkeypatch.setattr(worker, "_compute_report_summary", AsyncMock(return_value={}))
+    monkeypatch.setattr(worker, "_finish_running_audit", AsyncMock(return_value=False))
+    monkeypatch.setattr(worker, "generate_suggestions", AsyncMock(return_value=[]))
+    await worker._run(run.id, run.org_id)
+    for judge in (router.evaluate, worker.judge_messages, worker.generate_suggestions):
+        request = str(judge.await_args)
+        assert "Confirmar el monto" in request and a not in request and b not in request
+    [finding] = worker._persist_message_evals.await_args.kwargs["verdicts"]
+    assert finding.seq == 4 and finding.issue_type == "contradiccion"
+    assert finding.issue_subtype == "cbu_no_autorizado" and finding.severity == "critica"
+    assert a not in finding.note and b not in finding.note
+    fields = worker._persist_conversation_eval.await_args.args[-1]
+    assert fields["requiere_revision_humana"] and not fields["has_veto"]
+
+
+def test_judge_cannot_invent_a_payment_contradiction_or_disclose_digits():
+    from app.workers.audit import _payment_verdicts
+
+    a = _synthetic_account("2")
+    turns = [turn(3, "assistant", f"CBU de cobro: {a}")]
+    judge = MessageVerdict(
+        seq=3, label="error", issue_type="alucinacion", note=f"CBU incorrecto {a}"
+    )
+    [finding] = _payment_verdicts(turns, [judge], None)
+    assert finding.issue_subtype == "cbu_sin_referencia" and finding.issue_type is None
+    [finding] = _payment_verdicts(turns, [judge], {a})
+    assert finding.label == "ok"
+    judge = MessageVerdict(seq=3, label="warning", issue_type="otro", note=f"Revisar {a}")
+    [finding] = _payment_verdicts(turns, [judge], {a})
+    assert finding.issue_type == "otro" and a not in finding.note
+    from app.services.validators.cbu import redact_cbus
+
+    for separator in ("  ", " -  ", "\n", "\r\n   "):
+        split = a[:8] + separator + a[8:]
+        assert a[:8] not in redact_cbus(split) and a[8:] not in redact_cbus(split)
+        assert a[:8] not in _format_source_of_truth({"info": {"nota": split}})
+    assert redact_cbus("Pedido 12345 por $900") == "Pedido 12345 por $900"
+
+
+def test_ambiguous_steps_are_not_presented_as_authority():
+    doc = {"pasos_obligatorios": ["Solicitar el monto"]}
+    for oversized, expected in (
+        (
+            {"pasos_obligatorios": ["Confirmar", "x" * 5000], "nombre": "Ventas"},
+            {"nombre": "Ventas"},
+        ),
+        (["Confirmar monto", "x" * 5000], ["Confirmar monto"]),
+    ):
+        source = _format_source_of_truth({"empresa": oversized})
+        assert json.loads(source.split("[empresa]\n")[1]) == expected
+    assert _format_source_of_truth({"uno": doc, "otro": doc}) is None
+    assert _format_source_of_truth({"uno": {"pasos_obligatorios": "Solicitar el monto"}}) is None
+    assert (
+        _format_source_of_truth({"uno": {"pasos_obligatorios": ["", "Pedir comprobante"]}}) is None
+    )
+
+
+@pytest.mark.parametrize("wrong_scope", ["project_id", "org_id"])
+async def test_worker_rejects_another_supervisors_scope_before_loading_sources(
+    monkeypatch, wrong_scope
+):
+    import uuid
+    from unittest.mock import Mock
+
+    from app.models import Audit, Supervisor
+    from app.workers import audit as worker
+
+    run = Audit(
+        id=uuid.uuid4(),
+        org_id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        supervisor_id=uuid.uuid4(),
+        status="running",
+    )
+    supervisor = Supervisor(id=run.supervisor_id, project_id=run.project_id, org_id=run.org_id)
+    setattr(supervisor, wrong_scope, uuid.uuid4())
+    txn = Mock(return_value=AsyncMock())
+    txn.return_value.__aenter__.return_value.get.side_effect = [Mock(), supervisor]
+    monkeypatch.setattr(worker, "tenant_txn", txn)
+    monkeypatch.setattr(worker, "_load_audit_conversations", AsyncMock(return_value=(run, [])))
+    monkeypatch.setattr(worker, "get_org_llm_key", lambda *_: "simulated")
+    with pytest.raises(worker.FatalLLMError, match="Supervisor unavailable"):
+        await worker._run(run.id, run.org_id)

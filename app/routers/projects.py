@@ -167,7 +167,7 @@ async def create_project(
     current_user: CurrentUser = _identity,
     session: AsyncSession = _tenant_session,
 ) -> ProjectCreateResponse:
-    if session.info.get("member_role") in {"member", "editor", "viewer"}:
+    if session.info.get("member_role") in {"member", "editor", "viewer", "reader"}:
         raise HTTPException(status_code=403, detail="Solo administración puede crear proyectos")
     slug = payload.slug or _slugify(payload.name)
     public_id = f"proj_{uuid.uuid4().hex[:24]}"

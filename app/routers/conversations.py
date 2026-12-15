@@ -375,7 +375,7 @@ def _global_review(row, actor_sub: str) -> GlobalReview | None:
         stage=row.stage or "todo",
         version=row.version or 0,
         assignee_name=((row.full_name or "").strip() or row.assignee_id) if assigned else None,
-        can_move=assigned and row.assignee_sub == actor_sub,
+        can_move=assigned and row.role != "reader" and row.assignee_sub == actor_sub,
         needs_intervention=alert if alert or complete else None,
         score=visible_score(row.run_score, row.run_score_final),
         topic=row.topic,
