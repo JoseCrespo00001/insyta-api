@@ -102,6 +102,8 @@ def _parse(text: str) -> list[MessageVerdict]:
     try:
         return _JudgeResponse.model_validate(json.loads(text)).verdicts
     except (json.JSONDecodeError, ValidationError) as exc:
+        if isinstance(exc, ValidationError):
+            logger.warning("[AUDIT:MSG] invalid verdict fields=%s", sorted({loc for error in exc.errors(include_input=False, include_context=False, include_url=False) for loc in error["loc"] if loc in ("label", "severity")}))
         logger.warning("[AUDIT:MSG] invalid verdict response kind=%s types=%s", type(exc).__name__, sorted({e["type"] for e in exc.errors(include_input=False, include_context=False, include_url=False)}) if isinstance(exc, ValidationError) else [])
         raise _InvalidVerdictsError(
             "DeepSeek devolvió veredictos de mensajes con formato inválido.", public=True
@@ -121,10 +123,13 @@ async def _judge_messages_once(
     objective: str | None = None,
     business_context: str | None = None,
     provider: str | None = None,
+    retry: bool = False,
 ) -> list[MessageVerdict]:
     require_deepseek(provider)
     logger.info("[AUDIT:MSG] judge provider=deepseek n_msgs=%d", len(messages))
     user_prompt = _build_user_prompt(messages, emphasis, free_text, objective, business_context)
+    if retry:
+        user_prompt += ('\nLa respuesta anterior fue inválida o incompleta. Repetí el JSON completo. Para label usá únicamente "ok", "warning" o "error"; para severity, "baja", "media", "alta", "critica" o null (sin comillas). Incluí un veredicto por cada mensaje del asistente, con su seq.')
     text = await _deepseek(user_prompt)
     assistant_seqs = {m["seq"] for m in messages if m["role"] == "assistant"}
     verdicts = []
@@ -145,7 +150,7 @@ async def _judge_messages_once(
 async def judge_messages(messages: list[dict], *, emphasis: list[str] | None = None, free_text: str | None = None, objective: str | None = None, business_context: str | None = None, provider: str | None = None) -> list[MessageVerdict]:
     for attempt in range(3):
         try:
-            return await _judge_messages_once(messages, emphasis=emphasis, free_text=free_text, objective=objective, business_context=business_context, provider=provider)
+            return await _judge_messages_once(messages, emphasis=emphasis, free_text=free_text, objective=objective, business_context=business_context, provider=provider, retry=attempt > 0)
         except _InvalidVerdictsError:
             if attempt == 2:
                 raise

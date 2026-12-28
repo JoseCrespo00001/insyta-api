@@ -150,6 +150,11 @@ async def test_invalid_verdict_retries_without_leaking(monkeypatch, caplog):
     result = await audit_judge.judge_messages([{"role": "assistant", "seq": 1, "content": "privado"}])
     assert len(result) == 1 and result[0].label == "ok" and send.await_count == 2
     delay.assert_awaited_once_with(1)
+    first_prompt = send.await_args_list[0].args[0]
+    retry_prompt = send.await_args_list[1].args[0]
+    assert "La respuesta anterior" not in first_prompt
+    assert retry_prompt.startswith(first_prompt)
+    assert "Para label usá únicamente" in retry_prompt and "para severity" in retry_prompt
     assert "privado" not in caplog.text and "ValidationError" in caplog.text and "list_type" in caplog.text
 
 
@@ -161,3 +166,10 @@ async def test_invalid_verdict_retries_are_bounded(monkeypatch):
     with pytest.raises(TransientLLMError):
         await audit_judge.judge_messages([{"role": "assistant", "seq": 1, "content": "hola"}])
     assert send.await_count == 3
+
+
+def test_invalid_literal_log_is_sanitized(caplog):
+    with pytest.raises(TransientLLMError):
+        audit_judge._parse('{"verdicts":[{"seq":1,"label":"secret-value","severity":"secret-value"}]}')
+    assert "fields=['label', 'severity']" in caplog.text
+    assert "secret-value" not in caplog.text
