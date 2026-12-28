@@ -140,3 +140,24 @@ async def test_extra_fields_in_message_verdicts_are_never_retained(monkeypatch):
     result = await audit_judge.judge_messages([{"role": "assistant", "seq": 1, "content": "hola"}])
     assert len(result) == 1 and result[0].label == "warning"
     assert "privado" not in result[0].model_dump_json()
+
+@pytest.mark.asyncio
+async def test_invalid_verdict_retries_without_leaking(monkeypatch, caplog):
+    send = AsyncMock(side_effect=['{"verdicts":"privado"}', '{"verdicts":[{"seq":1,"label":"ok"}]}'])
+    delay = AsyncMock()
+    monkeypatch.setattr(audit_judge, "_deepseek", send)
+    monkeypatch.setattr(audit_judge.asyncio, "sleep", delay)
+    result = await audit_judge.judge_messages([{"role": "assistant", "seq": 1, "content": "privado"}])
+    assert len(result) == 1 and result[0].label == "ok" and send.await_count == 2
+    delay.assert_awaited_once_with(1)
+    assert "privado" not in caplog.text and "ValidationError" in caplog.text and "list_type" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_invalid_verdict_retries_are_bounded(monkeypatch):
+    send = AsyncMock(return_value='{"verdicts":"privado"}')
+    monkeypatch.setattr(audit_judge, "_deepseek", send)
+    monkeypatch.setattr(audit_judge.asyncio, "sleep", AsyncMock())
+    with pytest.raises(TransientLLMError):
+        await audit_judge.judge_messages([{"role": "assistant", "seq": 1, "content": "hola"}])
+    assert send.await_count == 3

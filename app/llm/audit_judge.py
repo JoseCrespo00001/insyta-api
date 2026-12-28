@@ -7,6 +7,7 @@ taxonomy (type/subtype/severity) and a short note.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Literal
@@ -88,6 +89,9 @@ def _build_user_prompt(
     lines.append(transcript(messages))
     return "\n".join(lines)
 
+class _InvalidVerdictsError(TransientLLMError):
+    pass
+
 
 def _parse(text: str) -> list[MessageVerdict]:
     text = text.strip()
@@ -97,8 +101,9 @@ def _parse(text: str) -> list[MessageVerdict]:
             text = text[4:].lstrip()
     try:
         return _JudgeResponse.model_validate(json.loads(text)).verdicts
-    except (json.JSONDecodeError, ValidationError):
-        raise TransientLLMError(
+    except (json.JSONDecodeError, ValidationError) as exc:
+        logger.warning("[AUDIT:MSG] invalid verdict response kind=%s types=%s", type(exc).__name__, sorted({e["type"] for e in exc.errors(include_input=False, include_context=False, include_url=False)}) if isinstance(exc, ValidationError) else [])
+        raise _InvalidVerdictsError(
             "DeepSeek devolvió veredictos de mensajes con formato inválido.", public=True
         ) from None
 
@@ -108,7 +113,7 @@ async def _deepseek(user_prompt: str) -> str:
     return response.choices[0].message.content
 
 
-async def judge_messages(
+async def _judge_messages_once(
     messages: list[dict],
     *,
     emphasis: list[str] | None = None,
@@ -131,8 +136,18 @@ async def judge_messages(
             verdict = MessageVerdict(seq=verdict.seq, label="ok", policy_basis=verdict.policy_basis)
         verdicts.append(verdict)
     if assistant_seqs:
-        raise TransientLLMError(
+        raise _InvalidVerdictsError(
             "DeepSeek devolvió una evaluación de mensajes incompleta.", public=True
         )
     logger.info("[AUDIT:MSG] judge devolvió verdicts=%d", len(verdicts))
     return verdicts
+
+async def judge_messages(messages: list[dict], *, emphasis: list[str] | None = None, free_text: str | None = None, objective: str | None = None, business_context: str | None = None, provider: str | None = None) -> list[MessageVerdict]:
+    for attempt in range(3):
+        try:
+            return await _judge_messages_once(messages, emphasis=emphasis, free_text=free_text, objective=objective, business_context=business_context, provider=provider)
+        except _InvalidVerdictsError:
+            if attempt == 2:
+                raise
+            logger.warning("[AUDIT:MSG] invalid verdict response; retry=%d", attempt + 1)
+            await asyncio.sleep(2 ** attempt)
